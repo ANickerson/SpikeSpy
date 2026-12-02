@@ -3293,6 +3293,8 @@ class ViewerState(QObject):
             else None
         )
         if candidate is not None:
+            if getattr(self, "is_streaming", False) and getattr(self, "follow_live", False):
+                self.set_follow_live(False)
             target_ch = str(getattr(candidate, "channel", "") or "")
             cur_ch = getattr(self.analog_signal, "name", "") or ""
             if target_ch and target_ch != cur_ch:

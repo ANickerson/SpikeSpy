@@ -38,8 +38,11 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLineEdit,
@@ -50,9 +53,11 @@ from PySide6.QtWidgets import (
     QMdiSubWindow,
     QMenu,
     QMenuBar,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QTableView,
+    QToolBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -63,6 +68,11 @@ from PySide6.QtWidgets import (
 )
 
 from spikespy.check_update import ReleaseNotesDialog, VersionCheckThread
+from spikespy.live_diagnostics import (
+    compute_channel_diagnostics,
+    compute_stim_watchdog,
+    compute_units_live_health,
+)
 from spikespy.processing import MultiAnalogSignal
 
 # import PySide6QtAds as QtAds
@@ -153,24 +163,36 @@ suggestors: Dict[str, UnitSuggestor] = {}
 
 
 class ProtocolPhasesDialog(QDialog):
-    """Dialog for adding, editing, reordering, and removing protocol marker phases."""
+    """Dialog for adding, editing, reordering, and removing protocol marker phases and automation."""
 
     def __init__(
         self,
         phases: List[str],
         defaults: List[str],
         parent: Optional[QWidget] = None,
+        phase_actions: Optional[Dict[str, Dict[str, Any]]] = None,
+        available_layouts: Optional[List[str]] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Configure Protocol Phases")
-        self.setMinimumSize(420, 340)
+        self.setMinimumSize(460, 440)
         self._defaults = list(defaults)
+        self._phase_actions: Dict[str, Dict[str, Any]] = {
+            str(k): dict(v)
+            for k, v in (phase_actions or {}).items()
+            if isinstance(v, dict)
+        }
+        self._available_layouts: List[str] = [
+            str(x) for x in (available_layouts or []) if str(x).strip()
+        ]
+        self._syncing_auto = False
 
         layout = QVBoxLayout(self)
 
         hint = QLabel(
             "Customize protocol phases for quick tagging. "
-            "The first 9 phases are automatically assigned Ctrl+1 through Ctrl+9.",
+            "The first 9 phases are automatically assigned Ctrl+1 through Ctrl+9. "
+            "Optionally configure automatic actions (layout switch, live auto-scan, checkpoint) per phase.",
             self,
         )
         hint.setWordWrap(True)
@@ -191,6 +213,7 @@ class ProtocolPhasesDialog(QDialog):
         self.list_phases.setDragDropMode(QAbstractItemView.InternalMove)
         self.list_phases.setDefaultDropAction(Qt.MoveAction)
         self.list_phases.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list_phases.currentRowChanged.connect(self._on_phase_selection_changed)
         list_row.addWidget(self.list_phases, 1)
 
         side_btns = QVBoxLayout()
@@ -211,6 +234,33 @@ class ProtocolPhasesDialog(QDialog):
         list_row.addLayout(side_btns)
         layout.addLayout(list_row, 1)
 
+        # Phase automation settings
+        self.grp_phase_auto = QGroupBox("Selected Phase Automation", self)
+        auto_form = QFormLayout(self.grp_phase_auto)
+        auto_form.setContentsMargins(8, 8, 8, 8)
+        auto_form.setSpacing(4)
+
+        self.combo_phase_layout = QComboBox(self.grp_phase_auto)
+        self.combo_phase_layout.addItem("(Unchanged)", "")
+        for lname in self._available_layouts:
+            self.combo_phase_layout.addItem(lname, lname)
+        self.combo_phase_layout.currentIndexChanged.connect(self._on_phase_auto_changed)
+        auto_form.addRow("Switch Layout:", self.combo_phase_layout)
+
+        self.combo_phase_auto_scan = QComboBox(self.grp_phase_auto)
+        self.combo_phase_auto_scan.addItem("(Unchanged)", "")
+        self.combo_phase_auto_scan.addItem("Enable Live Auto-Scan", "on")
+        self.combo_phase_auto_scan.addItem("Disable Live Auto-Scan", "off")
+        self.combo_phase_auto_scan.currentIndexChanged.connect(self._on_phase_auto_changed)
+        auto_form.addRow("Live Auto-Scan:", self.combo_phase_auto_scan)
+
+        self.chk_phase_checkpoint = QCheckBox(
+            "Save Live Checkpoint on Phase Start", self.grp_phase_auto
+        )
+        self.chk_phase_checkpoint.toggled.connect(self._on_phase_auto_changed)
+        auto_form.addRow(self.chk_phase_checkpoint)
+        layout.addWidget(self.grp_phase_auto)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self
         )
@@ -219,6 +269,10 @@ class ProtocolPhasesDialog(QDialog):
         layout.addWidget(buttons)
 
         self._populate(phases)
+        if self.list_phases.count() > 0:
+            self.list_phases.setCurrentRow(0)
+        else:
+            self._on_phase_selection_changed(-1)
 
     def _populate(self, phases: List[str]):
         self.list_phases.clear()
@@ -229,6 +283,46 @@ class ProtocolPhasesDialog(QDialog):
             item = QListWidgetItem(text)
             item.setFlags(item.flags() | Qt.ItemIsEditable)
             self.list_phases.addItem(item)
+
+    def _current_phase_label(self) -> str:
+        item = self.list_phases.currentItem()
+        return item.text().strip() if item is not None else ""
+
+    def _on_phase_selection_changed(self, row: int):
+        label = self._current_phase_label() if row >= 0 else ""
+        self.grp_phase_auto.setEnabled(bool(label))
+        cfg = dict(self._phase_actions.get(label, {})) if label else {}
+        self._syncing_auto = True
+        try:
+            lname = str(cfg.get("layout", "") or "")
+            if lname and self.combo_phase_layout.findData(lname) < 0:
+                self.combo_phase_layout.addItem(lname, lname)
+            lidx = self.combo_phase_layout.findData(lname)
+            self.combo_phase_layout.setCurrentIndex(max(0, lidx))
+
+            ascan = str(cfg.get("auto_scan", "") or "")
+            aidx = self.combo_phase_auto_scan.findData(ascan)
+            self.combo_phase_auto_scan.setCurrentIndex(max(0, aidx))
+
+            self.chk_phase_checkpoint.setChecked(bool(cfg.get("checkpoint", False)))
+        finally:
+            self._syncing_auto = False
+
+    def _on_phase_auto_changed(self, *_args):
+        if self._syncing_auto:
+            return
+        label = self._current_phase_label()
+        if not label:
+            return
+        entry = {
+            "layout": str(self.combo_phase_layout.currentData() or ""),
+            "auto_scan": str(self.combo_phase_auto_scan.currentData() or ""),
+            "checkpoint": bool(self.chk_phase_checkpoint.isChecked()),
+        }
+        if entry["layout"] or entry["auto_scan"] or entry["checkpoint"]:
+            self._phase_actions[label] = entry
+        else:
+            self._phase_actions.pop(label, None)
 
     def _add_phase(self):
         text = self.edit_new_phase.text().strip()
@@ -267,10 +361,15 @@ class ProtocolPhasesDialog(QDialog):
     def _remove_selected(self):
         row = self.list_phases.currentRow()
         if row >= 0:
-            self.list_phases.takeItem(row)
+            item = self.list_phases.takeItem(row)
+            if item is not None:
+                self._phase_actions.pop(item.text().strip(), None)
 
     def _reset_defaults(self):
+        self._phase_actions.clear()
         self._populate(self._defaults)
+        if self.list_phases.count() > 0:
+            self.list_phases.setCurrentRow(0)
 
     def get_phases(self) -> List[str]:
         phases: List[str] = []
@@ -281,6 +380,14 @@ class ProtocolPhasesDialog(QDialog):
                 seen.add(text)
                 phases.append(text)
         return phases
+
+    def get_phase_actions(self) -> Dict[str, Dict[str, Any]]:
+        valid = set(self.get_phases())
+        return {
+            k: dict(v)
+            for k, v in self._phase_actions.items()
+            if k in valid and isinstance(v, dict)
+        }
 
 
 class MdiView(QMainWindow):
@@ -1410,6 +1517,16 @@ class MdiView(QMainWindow):
         self.lbl_live_telemetry.setVisible(False)
         self.toolbar.addWidget(self.lbl_live_telemetry)
 
+        self.lbl_stim_watchdog = QLabel("", self)
+        self.lbl_stim_watchdog.setToolTip("Live stimulus frequency / ISI watchdog")
+        self.lbl_stim_watchdog.setVisible(False)
+        self.toolbar.addWidget(self.lbl_stim_watchdog)
+
+        self.lbl_electrode_diag = QLabel("", self)
+        self.lbl_electrode_diag.setToolTip("Live electrode noise floor, clipping, and 50/60 Hz hum diagnostics")
+        self.lbl_electrode_diag.setVisible(False)
+        self.toolbar.addWidget(self.lbl_electrode_diag)
+
         self.btn_follow_live_pill = QPushButton("📡 Follow Live", self)
         self.btn_follow_live_pill.setCheckable(True)
         self.btn_follow_live_pill.setChecked(bool(getattr(self.state, "follow_live", True)))
@@ -1417,6 +1534,9 @@ class MdiView(QMainWindow):
         self.btn_follow_live_pill.clicked.connect(lambda _checked=False: self._toggle_follow_live())
         self.toolbar.addWidget(self.btn_follow_live_pill)
 
+        self._protocol_phase_actions: Dict[str, Dict[str, Any]] = (
+            self._load_protocol_phase_actions()
+        )
         self.btn_add_marker = QToolButton(self)
         self.btn_add_marker.setText("🏷 + Marker (M) ▾")
         self.btn_add_marker.setPopupMode(QToolButton.MenuButtonPopup)
@@ -1425,6 +1545,109 @@ class MdiView(QMainWindow):
         self.btn_add_marker.setMenu(self._marker_menu)
         self._rebuild_protocol_marker_menu()
         self.toolbar.addWidget(self.btn_add_marker)
+
+        # 5. Secondary Live UX Strip (hidden when all sub-bars are inactive)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.live_ux_toolbar = QToolBar("Live UX Strip", self)
+        self.live_ux_toolbar.setObjectName("LiveUXToolbar")
+        self.live_ux_toolbar.setMovable(False)
+        self.addToolBar(Qt.TopToolBarArea, self.live_ux_toolbar)
+
+        # 5a. Global Freeze-on-Inspect / Jump-to-Live Banner
+        self.global_live_paused_bar = QFrame(self.live_ux_toolbar)
+        self.global_live_paused_bar.setObjectName("global_live_paused_bar")
+        self.global_live_paused_bar.setStyleSheet(
+            "QFrame#global_live_paused_bar { background: #fef3c7; border: 1px solid #f59e0b; "
+            "border-radius: 4px; padding: 1px 6px; }"
+        )
+        glp_layout = QHBoxLayout(self.global_live_paused_bar)
+        glp_layout.setContentsMargins(4, 1, 4, 1)
+        glp_layout.setSpacing(6)
+        self.lbl_global_live_paused = QLabel(
+            "⏸ Live paused", self.global_live_paused_bar
+        )
+        self.lbl_global_live_paused.setStyleSheet("color: #92400e; font-weight: bold;")
+        self.btn_global_jump_live = QPushButton(
+            "📡 Jump to Live", self.global_live_paused_bar
+        )
+        self.btn_global_jump_live.setToolTip("Resume following incoming live sweeps (Space / Ctrl+L)")
+        self.btn_global_jump_live.clicked.connect(
+            lambda _checked=False: self.state.set_follow_live(True)
+            if self.state is not None
+            else None
+        )
+        glp_layout.addWidget(self.lbl_global_live_paused)
+        glp_layout.addWidget(self.btn_global_jump_live)
+        self.global_live_paused_bar.setVisible(False)
+        self._act_global_live_paused = self.live_ux_toolbar.addWidget(
+            self.global_live_paused_bar
+        )
+
+        # 5b. Live Candidate Triage Strip
+        self.candidate_triage_bar = QFrame(self.live_ux_toolbar)
+        self.candidate_triage_bar.setObjectName("candidate_triage_bar")
+        self.candidate_triage_bar.setStyleSheet(
+            "QFrame#candidate_triage_bar { background: #eff6ff; border: 1px solid #93c5fd; "
+            "border-radius: 4px; padding: 1px 6px; }"
+        )
+        ct_layout = QHBoxLayout(self.candidate_triage_bar)
+        ct_layout.setContentsMargins(4, 1, 4, 1)
+        ct_layout.setSpacing(4)
+        self.lbl_triage_summary = QLabel("🔬 0 Pending", self.candidate_triage_bar)
+        self.lbl_triage_summary.setStyleSheet("color: #1e3a8a; font-size: 11px;")
+        self.btn_triage_prev = QPushButton("◀ [", self.candidate_triage_bar)
+        self.btn_triage_prev.setToolTip("Previous pending candidate ([)")
+        self.btn_triage_prev.clicked.connect(lambda _c=False: self.cycle_active_candidate(-1))
+        self.btn_triage_next = QPushButton("] ▶", self.candidate_triage_bar)
+        self.btn_triage_next.setToolTip("Next pending candidate (])")
+        self.btn_triage_next.clicked.connect(lambda _c=False: self.cycle_active_candidate(1))
+        self.btn_triage_accept = QPushButton("✓ Accept (A)", self.candidate_triage_bar)
+        self.btn_triage_accept.setToolTip("Accept active candidate into a tracked unit (A)")
+        self.btn_triage_accept.clicked.connect(lambda _c=False: self.accept_active_candidate())
+        self.btn_triage_discard = QPushButton("✕ Discard (X)", self.candidate_triage_bar)
+        self.btn_triage_discard.setToolTip("Discard active candidate (X)")
+        self.btn_triage_discard.clicked.connect(lambda _c=False: self.discard_active_candidate())
+        ct_layout.addWidget(self.lbl_triage_summary)
+        ct_layout.addWidget(self.btn_triage_prev)
+        ct_layout.addWidget(self.btn_triage_next)
+        ct_layout.addWidget(self.btn_triage_accept)
+        ct_layout.addWidget(self.btn_triage_discard)
+        self.candidate_triage_bar.setVisible(False)
+        self._act_candidate_triage = self.live_ux_toolbar.addWidget(
+            self.candidate_triage_bar
+        )
+
+        # 5c. Per-Unit Live Health & Drift Strip
+        self.unit_health_bar = QWidget(self.live_ux_toolbar)
+        self._unit_health_layout = QHBoxLayout(self.unit_health_bar)
+        self._unit_health_layout.setContentsMargins(4, 1, 4, 1)
+        self._unit_health_layout.setSpacing(4)
+        self._unit_health_buttons: List[QPushButton] = []
+        self.unit_health_bar.setVisible(False)
+        self._act_unit_health = self.live_ux_toolbar.addWidget(self.unit_health_bar)
+        self.live_ux_toolbar.setVisible(False)
+
+        # Candidate Triage Keyboard Shortcuts ([ / ] cycle, A accept, X discard)
+        self.shortcut_candidate_prev = QShortcut(QKeySequence("["), self)
+        self.shortcut_candidate_prev.setContext(Qt.ApplicationShortcut)
+        self.shortcut_candidate_prev.activated.connect(
+            lambda: self._handle_triage_shortcut(lambda: self.cycle_active_candidate(-1))
+        )
+        self.shortcut_candidate_next = QShortcut(QKeySequence("]"), self)
+        self.shortcut_candidate_next.setContext(Qt.ApplicationShortcut)
+        self.shortcut_candidate_next.activated.connect(
+            lambda: self._handle_triage_shortcut(lambda: self.cycle_active_candidate(1))
+        )
+        self.shortcut_candidate_accept = QShortcut(QKeySequence("A"), self)
+        self.shortcut_candidate_accept.setContext(Qt.ApplicationShortcut)
+        self.shortcut_candidate_accept.activated.connect(
+            lambda: self._handle_triage_shortcut(self.accept_active_candidate)
+        )
+        self.shortcut_candidate_discard = QShortcut(QKeySequence("X"), self)
+        self.shortcut_candidate_discard.setContext(Qt.ApplicationShortcut)
+        self.shortcut_candidate_discard.activated.connect(
+            lambda: self._handle_triage_shortcut(self.discard_active_candidate)
+        )
 
         self._live_checkpoint_tick_count = 0
         self._live_cockpit_timer = QTimer(self)
@@ -1438,6 +1661,10 @@ class MdiView(QMainWindow):
             "onFollowLiveChanged",
             "onLoadNewFile",
             "onLiveTelemetryChanged",
+            "onCandidatesChanged",
+            "onCandidateSelectionChanged",
+            "onUnitListChanged",
+            "onUnitChange",
         ):
             sig = getattr(self.state, sig_name, None)
             if sig is not None and hasattr(sig, "connect"):
@@ -1928,15 +2155,109 @@ class MdiView(QMainWindow):
             )
             self.shortcut_protocol_markers.append(sc)
 
+    def _load_protocol_phase_actions(self) -> Dict[str, Dict[str, Any]]:
+        raw = None
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            raw = self.settings_file.value("protocol_phase_actions", None)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return {
+                        str(k): dict(v)
+                        for k, v in data.items()
+                        if isinstance(v, dict)
+                    }
+            except Exception:
+                return {}
+        elif isinstance(raw, dict):
+            return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+        return {}
+
+    def _save_protocol_phase_actions(self) -> None:
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            self.settings_file.setValue(
+                "protocol_phase_actions",
+                json.dumps(dict(getattr(self, "_protocol_phase_actions", {}) or {})),
+            )
+            self.settings_file.sync()
+
+    def get_protocol_phase_actions(self) -> Dict[str, Dict[str, Any]]:
+        return {
+            str(k): dict(v)
+            for k, v in (getattr(self, "_protocol_phase_actions", None) or {}).items()
+            if isinstance(v, dict)
+        }
+
+    def set_protocol_phase_actions(
+        self, actions: Dict[str, Dict[str, Any]], persist: bool = True
+    ) -> Dict[str, Dict[str, Any]]:
+        cleaned: Dict[str, Dict[str, Any]] = {}
+        for phase, cfg in (actions or {}).items():
+            key = str(phase).strip()
+            if not key or not isinstance(cfg, dict):
+                continue
+            entry = {
+                "layout": str(cfg.get("layout", "") or "").strip(),
+                "auto_scan": str(cfg.get("auto_scan", "") or "").strip().lower(),
+                "checkpoint": bool(cfg.get("checkpoint", False)),
+            }
+            if entry["auto_scan"] not in ("on", "off"):
+                entry["auto_scan"] = ""
+            if entry["layout"] or entry["auto_scan"] or entry["checkpoint"]:
+                cleaned[key] = entry
+        self._protocol_phase_actions = cleaned
+        if persist:
+            self._save_protocol_phase_actions()
+        return self.get_protocol_phase_actions()
+
+    def _execute_protocol_phase_actions(self, label: str) -> List[str]:
+        """Run any configured automation actions for the triggered protocol phase."""
+        cfg = (getattr(self, "_protocol_phase_actions", None) or {}).get(
+            str(label).strip()
+        )
+        if not isinstance(cfg, dict):
+            return []
+        executed: List[str] = []
+        layout_name = str(cfg.get("layout", "") or "").strip()
+        if layout_name and hasattr(self, "load_perspective"):
+            try:
+                if self.load_perspective(layout_name):
+                    executed.append(f"layout={layout_name}")
+            except Exception as exc:
+                logging.warning("Phase layout switch failed (%s): %s", layout_name, exc)
+
+        auto_scan = str(cfg.get("auto_scan", "") or "").strip().lower()
+        if auto_scan in ("on", "off") and self.state is not None and hasattr(self.state, "set_auto_scan_live"):
+            enabled = auto_scan == "on"
+            try:
+                self.state.set_auto_scan_live(enabled)
+                executed.append(f"auto-scan={'on' if enabled else 'off'}")
+            except Exception as exc:
+                logging.warning("Phase auto-scan toggle failed: %s", exc)
+
+        if bool(cfg.get("checkpoint", False)) and self.state is not None and hasattr(self.state, "save_live_checkpoint"):
+            try:
+                self.state.save_live_checkpoint()
+                executed.append("checkpoint")
+            except Exception as exc:
+                logging.warning("Phase checkpoint save failed: %s", exc)
+        return executed
+
     def open_protocol_phases_dialog(self) -> bool:
         """Open the Configure Protocol Phases dialog and apply changes if accepted."""
         dialog = ProtocolPhasesDialog(
             phases=self.get_protocol_phases(),
             defaults=list(self._PROTOCOL_MARKER_PRESETS),
             parent=self,
+            phase_actions=self.get_protocol_phase_actions(),
+            available_layouts=self.get_saved_perspectives()
+            if hasattr(self, "get_saved_perspectives")
+            else [],
         )
         if dialog.exec() == QDialog.Accepted:
             self.set_protocol_phases(dialog.get_phases(), persist=True)
+            self.set_protocol_phase_actions(dialog.get_phase_actions(), persist=True)
             sb = self.statusBar()
             if sb is not None:
                 sb.showMessage(
@@ -1944,6 +2265,62 @@ class MdiView(QMainWindow):
                 )
             return True
         return False
+
+    def _is_text_input_focused(self) -> bool:
+        w = QApplication.focusWidget()
+        return isinstance(
+            w,
+            (QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox),
+        )
+
+    def _handle_triage_shortcut(self, fn) -> None:
+        if self._is_text_input_focused():
+            return
+        fn()
+
+    def cycle_active_candidate(self, delta: int = 1) -> Optional[int]:
+        """Cycle the active candidate proposal forward/backward."""
+        if self.state is None or not hasattr(self.state, "get_visible_candidates"):
+            return None
+        visible = list(self.state.get_visible_candidates())
+        if not visible:
+            return None
+        ids = [int(c.candidate_id) for c in visible]
+        cur = getattr(self.state, "active_candidate_id", None)
+        if cur is None or int(cur) not in ids:
+            target = ids[0] if delta >= 0 else ids[-1]
+        else:
+            idx = (ids.index(int(cur)) + int(delta)) % len(ids)
+            target = ids[idx]
+        self.state.set_active_candidate(target)
+        return target
+
+    def accept_active_candidate(self) -> int:
+        """Accept the currently active candidate proposal."""
+        if self.state is None:
+            return -1
+        cid = getattr(self.state, "active_candidate_id", None)
+        if cid is None:
+            return -1
+        return int(self.state.accept_candidate(int(cid)))
+
+    def discard_active_candidate(self) -> bool:
+        """Discard the currently active candidate and auto-advance to the next."""
+        if self.state is None:
+            return False
+        cid = getattr(self.state, "active_candidate_id", None)
+        if cid is None:
+            return False
+        visible_before = [int(c.candidate_id) for c in self.state.get_visible_candidates()]
+        prev_idx = visible_before.index(int(cid)) if int(cid) in visible_before else 0
+        ok = bool(self.state.discard_candidate(int(cid)))
+        if ok:
+            remaining = [int(c.candidate_id) for c in self.state.get_visible_candidates()]
+            if remaining:
+                self.state.set_active_candidate(
+                    remaining[min(prev_idx, len(remaining) - 1)]
+                )
+        return ok
 
     def _active_viewer_state(self):
         """State backing the focused view (a container's local overlay if any)."""
@@ -1996,12 +2373,14 @@ class MdiView(QMainWindow):
             marker = self.state.add_protocol_marker(
                 label, stimno=self.state.stimno, category=category
             )
+            executed = self._execute_protocol_phase_actions(label)
             if marker is not None:
                 stimno = int(marker.get("stimno", getattr(self.state, "stimno", 0) or 0))
                 sb = self.statusBar()
                 if sb is not None:
+                    extra = f" [{', '.join(executed)}]" if executed else ""
                     sb.showMessage(
-                        f"Marker added at Sweep #{stimno}: {label}", 2500
+                        f"Marker added at Sweep #{stimno}: {label}{extra}", 3000
                     )
             return marker
         return None
@@ -2302,6 +2681,241 @@ class MdiView(QMainWindow):
             self.btn_follow_live_pill.setText("📡 Follow Live")
             self.btn_follow_live_pill.setStyleSheet("")
         self.btn_follow_live_pill.blockSignals(False)
+        self._update_live_ux_strip()
+
+    def _jump_to_unit_health(self, unit_idx: int, channel: str) -> None:
+        if self.state is None:
+            return
+        if channel and hasattr(self.state, "set_active_channel"):
+            avail = self.state.get_available_channels()
+            if not avail or channel in avail:
+                self.state.set_active_channel(channel)
+        if 0 <= int(unit_idx) < len(getattr(self.state, "spike_groups", []) or []):
+            self.state.setUnitGroup(int(unit_idx))
+
+    def _update_live_ux_strip(self) -> None:
+        state = getattr(self, "state", None)
+        if state is None:
+            return
+        is_streaming = bool(getattr(state, "is_streaming", False))
+        has_live = (
+            hasattr(state, "has_live_session") and bool(state.has_live_session())
+        )
+        follow_live = bool(getattr(state, "follow_live", True))
+        ev = getattr(state, "event_signal", None)
+        n_sweeps = len(ev) if ev is not None else 0
+
+        # 1. Global Live Paused / Jump-to-Live Banner
+        show_paused = is_streaming and not follow_live
+        if hasattr(self, "global_live_paused_bar"):
+            if show_paused:
+                behind = (
+                    int(state.get_live_behind_count())
+                    if hasattr(state, "get_live_behind_count")
+                    else 0
+                )
+                active_cand = (
+                    state.get_active_candidate()
+                    if hasattr(state, "get_active_candidate")
+                    else None
+                )
+                reason_tag = (
+                    f"Inspecting {active_cand.name}"
+                    if active_cand is not None
+                    else "History"
+                )
+                behind_txt = f" (+{behind} new sweeps)" if behind > 0 else ""
+                self.lbl_global_live_paused.setText(
+                    f"⏸ Live paused{behind_txt} — {reason_tag}"
+                )
+            self.global_live_paused_bar.setVisible(show_paused)
+            if hasattr(self, "_act_global_live_paused"):
+                self._act_global_live_paused.setVisible(show_paused)
+
+        # 2. Candidate Triage Strip
+        visible_cands = (
+            list(state.get_visible_candidates())
+            if hasattr(state, "get_visible_candidates")
+            else []
+        )
+        show_triage = len(visible_cands) > 0
+        if hasattr(self, "candidate_triage_bar"):
+            if show_triage:
+                active_cand = (
+                    state.get_active_candidate()
+                    if hasattr(state, "get_active_candidate")
+                    else None
+                )
+                if active_cand is not None:
+                    reason = str(getattr(active_cand, "proposal_reason", "") or "").strip()
+                    short_reason = (
+                        f" | {reason[:70]}…" if len(reason) > 70 else (f" | {reason}" if reason else "")
+                    )
+                    self.lbl_triage_summary.setText(
+                        f"🔬 {len(visible_cands)} Pending — {active_cand.name} "
+                        f"({active_cand.channel}, score={float(active_cand.score):.2f}){short_reason}"
+                    )
+                    self.lbl_triage_summary.setToolTip(reason or active_cand.name)
+                else:
+                    self.lbl_triage_summary.setText(
+                        f"🔬 {len(visible_cands)} Pending — press ] to inspect"
+                    )
+                    self.lbl_triage_summary.setToolTip("Use [ / ] to cycle candidates, A to accept, X to discard")
+                has_active = active_cand is not None
+                self.btn_triage_accept.setEnabled(has_active)
+                self.btn_triage_discard.setEnabled(has_active)
+            self.candidate_triage_bar.setVisible(show_triage)
+            if hasattr(self, "_act_candidate_triage"):
+                self._act_candidate_triage.setVisible(show_triage)
+
+        # 3. Per-Unit Live Health & Drift Strip
+        show_health = False
+        if hasattr(self, "unit_health_bar"):
+            fs_hz = (
+                float(state._candidate_sampling_rate())
+                if hasattr(state, "_candidate_sampling_rate")
+                else 30000.0
+            )
+            health_list = (
+                compute_units_live_health(
+                    getattr(state, "spike_groups", []) or [],
+                    n_sweeps,
+                    fs_hz,
+                )
+                if (is_streaming or has_live) and n_sweeps > 0
+                else []
+            )
+            show_health = len(health_list) > 0
+            # Rebuild pill buttons cleanly
+            for btn in self._unit_health_buttons:
+                self._unit_health_layout.removeWidget(btn)
+                btn.deleteLater()
+            self._unit_health_buttons.clear()
+
+            style_map = {
+                "locked": "background: #dcfce7; color: #166534; border: 1px solid #86efac; border-radius: 8px; padding: 1px 6px; font-size: 11px;",
+                "drifting": "background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; border-radius: 8px; padding: 1px 6px; font-size: 11px; font-weight: bold;",
+                "lost": "background: #fee2e2; color: #991b1b; border: 1px solid #ef4444; border-radius: 8px; padding: 1px 6px; font-size: 11px; font-weight: bold;",
+                "idle": "background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; border-radius: 8px; padding: 1px 6px; font-size: 11px;",
+            }
+            icon_map = {"locked": "●", "drifting": "▲", "lost": "✕", "idle": "○"}
+            for h in health_list:
+                btn = QPushButton(f"{icon_map.get(h.status, '●')} {h.summary}", self.unit_health_bar)
+                btn.setStyleSheet(style_map.get(h.status, style_map["idle"]))
+                btn.setToolTip(
+                    f"{h.name} ({h.channel or 'active ch'})\n"
+                    f"Status: {h.status}\n"
+                    f"Recent hit rate: {h.recent_hit_rate:.0%}\n"
+                    f"Latency drift: {h.latency_drift_ms:+.2f} ms\n"
+                    f"Consecutive misses: {h.consecutive_misses}\n"
+                    "Click to jump to unit & channel"
+                )
+                btn.clicked.connect(
+                    lambda _c=False, uidx=h.unit_index, ch=h.channel: self._jump_to_unit_health(
+                        uidx, ch
+                    )
+                )
+                self._unit_health_layout.addWidget(btn)
+                self._unit_health_buttons.append(btn)
+
+            self.unit_health_bar.setVisible(show_health)
+            if hasattr(self, "_act_unit_health"):
+                self._act_unit_health.setVisible(show_health)
+
+        if hasattr(self, "live_ux_toolbar"):
+            self.live_ux_toolbar.setVisible(show_paused or show_triage or show_health)
+
+        # 4. Stimulus Watchdog Pill
+        if hasattr(self, "lbl_stim_watchdog"):
+            if (is_streaming or has_live) and ev is not None and n_sweeps > 0:
+                times_s = getattr(ev, "times", None)
+                if times_s is not None:
+                    now_s = None
+                    if is_streaming and hasattr(state, "get_live_session_elapsed_s"):
+                        elapsed = float(state.get_live_session_elapsed_s() or 0.0)
+                        if elapsed > 0 and len(times_s) > 0:
+                            # Use elapsed time only if comparable to event times
+                            t_last = float(getattr(times_s[-1], "magnitude", times_s[-1]))
+                            if elapsed >= t_last:
+                                now_s = elapsed
+                    wd = compute_stim_watchdog(times_s, now_elapsed_s=now_s)
+                    self.lbl_stim_watchdog.setText(wd.label)
+                    if wd.status in ("stalled", "double_trigger"):
+                        self.lbl_stim_watchdog.setStyleSheet(
+                            "background: #fee2e2; color: #991b1b; border: 1px solid #ef4444; "
+                            "border-radius: 8px; padding: 2px 7px; font-weight: bold; font-size: 11px;"
+                        )
+                    elif wd.status == "irregular":
+                        self.lbl_stim_watchdog.setStyleSheet(
+                            "background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; "
+                            "border-radius: 8px; padding: 2px 7px; font-size: 11px;"
+                        )
+                    else:
+                        self.lbl_stim_watchdog.setStyleSheet(
+                            "background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; "
+                            "border-radius: 8px; padding: 2px 7px; font-size: 11px;"
+                        )
+                    self.lbl_stim_watchdog.setVisible(True)
+                else:
+                    self.lbl_stim_watchdog.setVisible(False)
+            else:
+                self.lbl_stim_watchdog.setVisible(False)
+
+        # 5. Live Electrode Signal Diagnostics Pill
+        if hasattr(self, "lbl_electrode_diag"):
+            if (is_streaming or has_live) and n_sweeps > 0:
+                chans = (
+                    state._candidate_scan_channels()
+                    if hasattr(state, "_candidate_scan_channels")
+                    else []
+                )
+                traces: Dict[str, Any] = {}
+                for ch in chans[:8]:
+                    erp = state.get_channel_erp(ch) if hasattr(state, "get_channel_erp") else None
+                    if erp is not None and len(erp) > 0:
+                        traces[ch] = erp
+                fs_hz = (
+                    float(state._candidate_sampling_rate())
+                    if hasattr(state, "_candidate_sampling_rate")
+                    else 30000.0
+                )
+                diags = compute_channel_diagnostics(traces, fs_hz)
+                if diags:
+                    clipping = [d for d in diags if d.status == "clipping"]
+                    humming = [d for d in diags if d.status == "hum"]
+                    if clipping:
+                        self.lbl_electrode_diag.setText(
+                            f"⚡ CLIP ({', '.join(d.channel for d in clipping[:2])})"
+                        )
+                        self.lbl_electrode_diag.setStyleSheet(
+                            "background: #fee2e2; color: #991b1b; border: 1px solid #ef4444; "
+                            "border-radius: 8px; padding: 2px 7px; font-weight: bold; font-size: 11px;"
+                        )
+                    elif humming:
+                        self.lbl_electrode_diag.setText(
+                            f"〰 50/60Hz ({', '.join(d.channel for d in humming[:2])})"
+                        )
+                        self.lbl_electrode_diag.setStyleSheet(
+                            "background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; "
+                            "border-radius: 8px; padding: 2px 7px; font-size: 11px;"
+                        )
+                    else:
+                        d0 = diags[0]
+                        self.lbl_electrode_diag.setText(
+                            f"📶 {d0.channel} σ={d0.mad_sigma:.3g}"
+                        )
+                        self.lbl_electrode_diag.setStyleSheet(
+                            "background: #f0fdf4; color: #166534; border: 1px solid #86efac; "
+                            "border-radius: 8px; padding: 2px 7px; font-size: 11px;"
+                        )
+                    self.lbl_electrode_diag.setToolTip(
+                        "\n".join(d.summary for d in diags)
+                    )
+                    self.lbl_electrode_diag.setVisible(True)
+                else:
+                    self.lbl_electrode_diag.setVisible(False)
+            else:
+                self.lbl_electrode_diag.setVisible(False)
 
     def export_csv(self):
         save_filename = QFileDialog.getSaveFileName(self, "Export")[0]

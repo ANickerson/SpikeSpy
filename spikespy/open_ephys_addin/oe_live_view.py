@@ -499,6 +499,15 @@ class OpenEphysLiveView(QWidget):
         diag_layout.addRow("Counters:", metrics_row)
         diag_layout.addRow("UI Strain / Loop Lag:", self.lbl_ui_perf)
 
+        self.lbl_stim_watchdog = QLabel("Stim: waiting")
+        self.lbl_stim_watchdog.setStyleSheet("color: #475569; font-size: 11px;")
+        diag_layout.addRow("Stimulus Watchdog:", self.lbl_stim_watchdog)
+
+        self.lbl_signal_quality = QLabel("Waiting for sweeps...")
+        self.lbl_signal_quality.setWordWrap(True)
+        self.lbl_signal_quality.setStyleSheet("color: #475569; font-size: 11px;")
+        diag_layout.addRow("Electrode Signal:", self.lbl_signal_quality)
+
         diag_divider = QFrame()
         diag_divider.setFrameShape(QFrame.HLine)
         diag_divider.setFrameShadow(QFrame.Sunken)
@@ -2360,6 +2369,64 @@ class OpenEphysLiveView(QWidget):
                 f"Normal (render {render_ms:.1f}ms, lag {lag_ms:.1f}ms)"
             )
             self.lbl_ui_perf.setStyleSheet("color: #2b7a2b;")
+
+        if self.state is not None:
+            try:
+                from ..live_diagnostics import (
+                    compute_channel_diagnostics,
+                    compute_stim_watchdog,
+                )
+
+                ev = getattr(self.state, "event_signal", None)
+                if ev is not None and len(ev) > 0 and hasattr(self, "lbl_stim_watchdog"):
+                    wd = compute_stim_watchdog(getattr(ev, "times", None))
+                    self.lbl_stim_watchdog.setText(wd.label)
+                    if wd.status in ("stalled", "double_trigger"):
+                        self.lbl_stim_watchdog.setStyleSheet(
+                            "color: #b91c1c; font-weight: bold; font-size: 11px;"
+                        )
+                    elif wd.status == "irregular":
+                        self.lbl_stim_watchdog.setStyleSheet(
+                            "color: #b45309; font-size: 11px;"
+                        )
+                    else:
+                        self.lbl_stim_watchdog.setStyleSheet(
+                            "color: #166534; font-size: 11px;"
+                        )
+
+                if hasattr(self, "lbl_signal_quality"):
+                    chans = (
+                        self.state._candidate_scan_channels()
+                        if hasattr(self.state, "_candidate_scan_channels")
+                        else []
+                    )
+                    traces = {}
+                    for ch in chans[:6]:
+                        erp = (
+                            self.state.get_channel_erp(ch)
+                            if hasattr(self.state, "get_channel_erp")
+                            else None
+                        )
+                        if erp is not None and len(erp) > 0:
+                            traces[ch] = erp
+                    fs_hz = (
+                        float(self.state._candidate_sampling_rate())
+                        if hasattr(self.state, "_candidate_sampling_rate")
+                        else 30000.0
+                    )
+                    diags = compute_channel_diagnostics(traces, fs_hz)
+                    if diags:
+                        self.lbl_signal_quality.setText(
+                            " | ".join(d.summary for d in diags[:4])
+                        )
+                        has_alert = any(d.status in ("clipping", "hum") for d in diags)
+                        self.lbl_signal_quality.setStyleSheet(
+                            "color: #b91c1c; font-weight: bold; font-size: 11px;"
+                            if has_alert
+                            else "color: #334155; font-size: 11px;"
+                        )
+            except Exception:
+                pass
 
         self._diag_tick = getattr(self, "_diag_tick", 0) + 1
         # Periodically check Open Ephys GUI status and auto-discover plugin (every 2.0s / 4 ticks)

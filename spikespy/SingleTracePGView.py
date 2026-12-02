@@ -195,6 +195,16 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         )
         self.axis_bar.addWidget(self.show_template_check)
 
+        self.show_proposal_overlays_check = QCheckBox("Proposal overlays", self)
+        self.show_proposal_overlays_check.setChecked(True)
+        self.show_proposal_overlays_check.setToolTip(
+            "Show draggable proposal blanking region and threshold lines for the active peak-crossing rule"
+        )
+        self.show_proposal_overlays_check.toggled.connect(
+            lambda _v: self._on_candidates_changed()
+        )
+        self.axis_bar.addWidget(self.show_proposal_overlays_check)
+
         self.add_navigation_actions(self.axis_bar)
         self.addToolBarBreak(Qt.TopToolBarArea)
         self.addToolBar(Qt.TopToolBarArea, self.axis_bar)
@@ -337,6 +347,53 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self.candidate_marker.setZValue(13)
             self.main_plot.addItem(self.candidate_marker)
             self.candidate_marker.setVisible(False)
+
+        # Draggable proposal blanking region and threshold lines (synced with candidate_config)
+        self._syncing_proposal_overlays: bool = False
+        self._proposal_overlay_context: Optional[Tuple[Any, ...]] = None
+        self.proposal_blank_region = pg.LinearRegionItem(
+            values=(0.0, 0.0),
+            movable=True,
+            brush=pg.mkBrush(239, 68, 68, 28),
+            pen=pg.mkPen((220, 38, 38), width=1, style=Qt.DashLine),
+            hoverBrush=pg.mkBrush(239, 68, 68, 55),
+        )
+        self.proposal_blank_region.setZValue(-11)
+        self.proposal_blank_region.setVisible(False)
+        self.main_plot.addItem(self.proposal_blank_region)
+        self.proposal_blank_region.sigRegionChangeFinished.connect(
+            self._on_proposal_blank_region_dragged
+        )
+
+        self.proposal_thresh_pos_line = pg.InfiniteLine(
+            angle=0,
+            movable=True,
+            pen=pg.mkPen((217, 119, 6), width=1.4, style=Qt.DashLine),
+            hoverPen=pg.mkPen((245, 158, 11), width=2.4),
+            label="Prop +: {value:.3f}",
+            labelOpts={"position": 0.08, "color": (180, 83, 9), "movable": True},
+        )
+        self.proposal_thresh_pos_line.setZValue(10)
+        self.proposal_thresh_pos_line.setVisible(False)
+        self.main_plot.addItem(self.proposal_thresh_pos_line)
+        self.proposal_thresh_pos_line.sigPositionChangeFinished.connect(
+            lambda: self._on_proposal_thresh_line_dragged(is_positive=True)
+        )
+
+        self.proposal_thresh_neg_line = pg.InfiniteLine(
+            angle=0,
+            movable=True,
+            pen=pg.mkPen((217, 119, 6), width=1.4, style=Qt.DashLine),
+            hoverPen=pg.mkPen((245, 158, 11), width=2.4),
+            label="Prop -: {value:.3f}",
+            labelOpts={"position": 0.08, "color": (180, 83, 9), "movable": True},
+        )
+        self.proposal_thresh_neg_line.setZValue(10)
+        self.proposal_thresh_neg_line.setVisible(False)
+        self.main_plot.addItem(self.proposal_thresh_neg_line)
+        self.proposal_thresh_neg_line.sigPositionChangeFinished.connect(
+            lambda: self._on_proposal_thresh_line_dragged(is_positive=False)
+        )
 
         # All convolution peaks drawn as one item (vertical segments y=0..1).
         self.conv_curve = pg.PlotDataItem(
@@ -571,6 +628,10 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         if hasattr(self.state, "onCandidateSelectionChanged"):
             self._connect_state(
                 self.state.onCandidateSelectionChanged, self._on_candidates_changed
+            )
+        if hasattr(self.state, "onCandidateConfigChanged"):
+            self._connect_state(
+                self.state.onCandidateConfigChanged, self._on_candidates_changed
             )
         if hasattr(self.state, "onChannelChange"):
             self._connect_state(self.state.onChannelChange, self._on_channel_change_event)
@@ -1411,6 +1472,149 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.candidate_marker.clear()
         self.candidate_marker.setVisible(False)
 
+    def _active_proposal_peak_rule(self, primary_ch: str) -> Optional[Tuple[int, Any]]:
+        if self.state is None:
+            return None
+        cfg = getattr(self.state, "candidate_config", None)
+        if cfg is None:
+            return None
+        items = getattr(cfg, "proposal_items", None) or []
+        for idx, rule in enumerate(items):
+            if not getattr(rule, "enabled", True):
+                continue
+            algo = str(getattr(rule, "algorithm", "") or "").strip().lower()
+            if algo not in ("peak_crossing", "zscore", "basic"):
+                continue
+            chans = list(getattr(rule, "channels", None) or [])
+            if chans and primary_ch and primary_ch not in chans:
+                continue
+            return idx, rule
+        return None
+
+    def _update_proposal_overlays(self, dpts_mag, sr: float) -> None:
+        if not hasattr(self, "proposal_blank_region"):
+            return
+        show = (
+            bool(self.show_proposal_overlays_check.isChecked())
+            if hasattr(self, "show_proposal_overlays_check")
+            else False
+        )
+        cfg = getattr(self.state, "candidate_config", None) if self.state is not None else None
+        if not show or cfg is None or dpts_mag is None or len(dpts_mag) == 0:
+            self.proposal_blank_region.setVisible(False)
+            self.proposal_thresh_pos_line.setVisible(False)
+            self.proposal_thresh_neg_line.setVisible(False)
+            self._proposal_overlay_context = None
+            return
+
+        primary = (
+            self.channel_bar.get_primary_channel()
+            if hasattr(self, "channel_bar") and self.channel_bar is not None
+            else getattr(getattr(self.state, "analog_signal", None), "name", "")
+        )
+        matched_rule = self._active_proposal_peak_rule(str(primary or ""))
+        has_candidate = (
+            self.state.get_active_candidate() is not None
+            if hasattr(self.state, "get_active_candidate")
+            else False
+        )
+        items = getattr(cfg, "proposal_items", None) or []
+        if matched_rule is None and not has_candidate and not items:
+            self.proposal_blank_region.setVisible(False)
+            self.proposal_thresh_pos_line.setVisible(False)
+            self.proposal_thresh_neg_line.setVisible(False)
+            self._proposal_overlay_context = None
+            return
+
+        from .candidate_detection import _robust_sigma, _threshold_to_signal_units
+
+        arr = np.asarray(dpts_mag, dtype=np.float64).ravel()
+        pre_offset_s = float(getattr(self.state, "pre_offset_s", 0.0) or 0.0)
+        blank_s = max(0.0, float(getattr(cfg, "blank_ms", 0.0) or 0.0) / 1000.0)
+
+        self._syncing_proposal_overlays = True
+        try:
+            if blank_s > 0.0:
+                self.proposal_blank_region.setRegion(
+                    (-pre_offset_s, -pre_offset_s + blank_s)
+                )
+                self.proposal_blank_region.setVisible(True)
+            else:
+                self.proposal_blank_region.setVisible(False)
+
+            if matched_rule is None:
+                self.proposal_thresh_pos_line.setVisible(False)
+                self.proposal_thresh_neg_line.setVisible(False)
+                self._proposal_overlay_context = None
+                return
+
+            rule_idx, rule = matched_rule
+            med = float(np.median(arr))
+            sigma = _robust_sigma(arr)
+            wf_units = (
+                getattr(self.state.analog_signal, "units", None)
+                if self.state is not None and self.state.analog_signal is not None
+                else None
+            )
+            unit_l = str(getattr(rule, "threshold_unit", "std") or "std").strip().lower()
+            if unit_l in ("mv", "uv", "µv", "μv"):
+                y_thresh = abs(
+                    _threshold_to_signal_units(float(rule.threshold), unit_l, wf_units)
+                )
+            else:
+                y_thresh = abs(float(rule.threshold)) * sigma
+
+            pol = str(getattr(rule, "polarity", "both") or "both").strip().lower()
+            show_pos = pol in ("both", "positive", "auto")
+            show_neg = pol in ("both", "negative", "auto")
+            self.proposal_thresh_pos_line.setValue(med + y_thresh)
+            self.proposal_thresh_pos_line.setVisible(show_pos)
+            self.proposal_thresh_neg_line.setValue(med - y_thresh)
+            self.proposal_thresh_neg_line.setVisible(show_neg)
+            self._proposal_overlay_context = (rule_idx, rule, med, sigma, wf_units)
+        finally:
+            self._syncing_proposal_overlays = False
+
+    def _on_proposal_blank_region_dragged(self) -> None:
+        if self._syncing_proposal_overlays or self.state is None:
+            return
+        lo, hi = self.proposal_blank_region.getRegion()
+        pre_offset_s = float(getattr(self.state, "pre_offset_s", 0.0) or 0.0)
+        new_blank_ms = max(0.0, (float(hi) - (-pre_offset_s)) * 1000.0)
+        self.state.update_candidate_config(blank_ms=round(new_blank_ms, 2))
+
+    def _on_proposal_thresh_line_dragged(self, is_positive: bool) -> None:
+        if (
+            self._syncing_proposal_overlays
+            or self.state is None
+            or self._proposal_overlay_context is None
+        ):
+            return
+        rule_idx, rule, med, sigma, wf_units = self._proposal_overlay_context
+        line = (
+            self.proposal_thresh_pos_line
+            if is_positive
+            else self.proposal_thresh_neg_line
+        )
+        new_y = float(line.value())
+        delta = max(1e-6, abs(new_y - float(med)))
+
+        unit_l = str(getattr(rule, "threshold_unit", "std") or "std").strip().lower()
+        if unit_l in ("mv", "uv", "µv", "μv"):
+            from .candidate_detection import _threshold_to_signal_units
+
+            scale = _threshold_to_signal_units(1.0, unit_l, wf_units) or 1.0
+            new_thresh = round(delta / abs(scale), 4)
+        else:
+            new_thresh = round(delta / max(float(sigma), 1e-12), 2)
+            new_thresh = max(0.5, min(50.0, new_thresh))
+
+        items = list(getattr(self.state.candidate_config, "proposal_items", None) or [])
+        if 0 <= int(rule_idx) < len(items):
+            updated = [it.to_dict() for it in items]
+            updated[int(rule_idx)]["threshold"] = float(new_thresh)
+            self.state.update_candidate_config(proposal_items=updated)
+
     def _on_histogram_result(self, result: Dict[str, Any], error: str):
         """Handle completed histogram computation."""
         if error or not result:
@@ -1734,6 +1938,7 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self._update_sweep_label(stimno)
         self._update_spike_markers()
         self._update_candidate_overlay(stimno, dpts_mag, sr)
+        self._update_proposal_overlays(dpts_mag, sr)
         self._update_tracking_controls(ug)
         self._update_template_curve(ug)
 
