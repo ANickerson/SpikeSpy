@@ -32,6 +32,9 @@ class OpenEphysController(QObject):
     messageSent = Signal(str, bool)
     configUpdated = Signal(int, str, bool)
     errorOccurred = Signal(str)
+    processorsQueried = Signal(list)
+    streamerDiscovered = Signal(object)
+    statusChangeCompleted = Signal(str, bool)
 
     def __init__(
         self,
@@ -52,6 +55,16 @@ class OpenEphysController(QObject):
         self._async_queue: Deque[Dict[str, Any]] = deque(maxlen=16)
         self._async_lock = threading.Lock()
         self._async_worker_running = False
+
+        self._poll_lock = threading.Lock()
+        self._poll_in_flight = False
+
+    def _safe_emit(self, signal: Any, *args: Any) -> None:
+        """Emit a Qt signal safely from any thread, ignoring deleted-QObject errors."""
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
 
     @property
     def base_url(self) -> str:
@@ -113,18 +126,18 @@ class OpenEphysController(QObject):
             status = data.get("mode", data.get("status", "IDLE")).upper()
             if status != self._last_status:
                 self._last_status = status
-                self.statusChanged.emit(status)
+                self._safe_emit(self.statusChanged, status)
             return status
         elif code == 200 and isinstance(data, str):
             status = data.strip().strip('"').upper()
             if status != self._last_status:
                 self._last_status = status
-                self.statusChanged.emit(status)
+                self._safe_emit(self.statusChanged, status)
             return status
         else:
             if self._last_status != "DISCONNECTED":
                 self._last_status = "DISCONNECTED"
-                self.statusChanged.emit("DISCONNECTED")
+                self._safe_emit(self.statusChanged, "DISCONNECTED")
             return "DISCONNECTED"
 
     def set_status(self, mode: str) -> bool:
@@ -146,9 +159,9 @@ class OpenEphysController(QObject):
         success = code in (200, 204)
         if success:
             self._last_status = mode_upper
-            self.statusChanged.emit(mode_upper)
+            self._safe_emit(self.statusChanged, mode_upper)
         else:
-            self.errorOccurred.emit(f"Failed to set status to {mode}: {resp}")
+            self._safe_emit(self.errorOccurred, f"Failed to set status to {mode}: {resp}")
         return success
 
     def get_processors(self) -> List[Dict[str, Any]]:
@@ -160,7 +173,7 @@ class OpenEphysController(QObject):
             if isinstance(data, dict) and "processors" in data:
                 return data["processors"]
             return [data] if isinstance(data, dict) else []
-        self.errorOccurred.emit(f"Failed to get processors: HTTP {code}")
+        self._safe_emit(self.errorOccurred, f"Failed to get processors: HTTP {code}")
         return []
 
     def send_message(self, text: str) -> bool:
@@ -177,9 +190,9 @@ class OpenEphysController(QObject):
         """
         code, resp = self._http_request("PUT", "/api/message", {"text": text})
         success = code in (200, 204)
-        self.messageSent.emit(text, success)
+        self._safe_emit(self.messageSent, text, success)
         if not success:
-            self.errorOccurred.emit(f"Failed to send message: HTTP {code}")
+            self._safe_emit(self.errorOccurred, f"Failed to send message: HTTP {code}")
         return success
 
     def send_processor_config(self, processor_id: int, config_text: str) -> Dict[str, Any]:
@@ -198,10 +211,22 @@ class OpenEphysController(QObject):
             {"text": config_text},
         )
         success = code in (200, 204)
-        self.configUpdated.emit(processor_id, config_text, success)
+        self._safe_emit(self.configUpdated, processor_id, config_text, success)
         if isinstance(resp, dict):
             return resp
         return {"status": "ok" if success else "error", "response": resp}
+
+    @staticmethod
+    def _extract_spikespy_streamer_id(procs: List[Dict[str, Any]]) -> Optional[int]:
+        """Extract the SpikeSpy Streamer processor ID from a processor list."""
+        for p in procs:
+            if not isinstance(p, dict):
+                continue
+            p_name = str(p.get("name", "")).lower()
+            p_type = str(p.get("type", "")).lower()
+            if "spikespy" in p_name or "spikespy" in p_type:
+                return p.get("id")
+        return None
 
     def find_spikespy_streamer_processor(self) -> Optional[int]:
         """Find the SpikeSpy Streamer processor ID in the Open Ephys signal chain.
@@ -210,12 +235,7 @@ class OpenEphysController(QObject):
             Processor ID integer if found, None otherwise.
         """
         procs = self.get_processors()
-        for p in procs:
-            p_name = str(p.get("name", "")).lower()
-            p_type = str(p.get("type", "")).lower()
-            if "spikespy" in p_name or "spikespy" in p_type:
-                return p.get("id")
-        return None
+        return self._extract_spikespy_streamer_id(procs)
 
     def ping_processor(self, processor_id: int) -> tuple[bool, Dict[str, Any]]:
         """Send a heartbeat ping to a specific processor via its config endpoint."""
@@ -312,4 +332,103 @@ class OpenEphysController(QObject):
                 self.sync_unit_annotation(info)
             except Exception:
                 pass
+
+    def poll_status_async(self, discover_streamer: bool = False) -> None:
+        """Poll Open Ephys status in a single non-overlapping background thread.
+
+        Honors `_failure_backoff_s` after recent failures and prevents overlapping polls.
+        When connected and `discover_streamer=True`, also discovers the SpikeSpy Streamer
+        processor ID and emits `streamerDiscovered`.
+        """
+        if (
+            self._last_failure_ts > 0.0
+            and (time.monotonic() - self._last_failure_ts) < self._failure_backoff_s
+        ):
+            return
+        with self._poll_lock:
+            if self._poll_in_flight:
+                return
+            self._poll_in_flight = True
+
+        def _run_poll() -> None:
+            try:
+                status = self.get_status()
+                if discover_streamer and status != "DISCONNECTED":
+                    found_id = self.find_spikespy_streamer_processor()
+                    self._safe_emit(self.streamerDiscovered, found_id)
+            except Exception:
+                logger.debug("Async status poll failed", exc_info=True)
+            finally:
+                with self._poll_lock:
+                    self._poll_in_flight = False
+
+        t = threading.Thread(
+            target=_run_poll,
+            name="SpikeSpy-OEPoll",
+            daemon=True,
+        )
+        t.start()
+
+    def query_processors_async(self) -> None:
+        """Query active Open Ephys processors in a background thread.
+
+        Emits `processorsQueried(procs)` on completion (empty list if unreachable/none),
+        and also emits `streamerDiscovered(found_id)` if a SpikeSpy Streamer is found.
+        """
+
+        def _run_query() -> None:
+            try:
+                procs = self.get_processors()
+                self._safe_emit(self.processorsQueried, procs)
+                found_id = self._extract_spikespy_streamer_id(procs)
+                if found_id is not None:
+                    self._safe_emit(self.streamerDiscovered, found_id)
+            except Exception:
+                logger.debug("Async processor query failed", exc_info=True)
+                self._safe_emit(self.processorsQueried, [])
+
+        t = threading.Thread(
+            target=_run_query,
+            name="SpikeSpy-OEQueryProcs",
+            daemon=True,
+        )
+        t.start()
+
+    def set_status_async(self, mode: str) -> None:
+        """Set Open Ephys acquisition mode in a background thread.
+
+        Emits `statusChangeCompleted(mode.upper(), ok)` when finished.
+        """
+        mode_upper = mode.upper()
+
+        def _run_set_status() -> None:
+            ok = False
+            try:
+                ok = self.set_status(mode_upper)
+            except Exception:
+                logger.debug("Async set_status failed", exc_info=True)
+            self._safe_emit(self.statusChangeCompleted, mode_upper, ok)
+
+        t = threading.Thread(
+            target=_run_set_status,
+            name="SpikeSpy-OESetStatus",
+            daemon=True,
+        )
+        t.start()
+
+    def send_message_async(self, text: str) -> None:
+        """Send a broadcast message via Open Ephys MessageCenter in a background thread."""
+
+        def _run_send_message() -> None:
+            try:
+                self.send_message(text)
+            except Exception:
+                logger.debug("Async send_message failed", exc_info=True)
+
+        t = threading.Thread(
+            target=_run_send_message,
+            name="SpikeSpy-OESendMessage",
+            daemon=True,
+        )
+        t.start()
 

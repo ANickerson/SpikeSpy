@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import sys
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -63,6 +64,7 @@ from .processing import (
     LiveERPBuffer,
     DiskRowStore,
     clear_live_cache_dir,
+    live_cache_dir,
     MultiAnalogSignal,
     MultiChannelTemplateMatcher,
     create_erp_signals,
@@ -728,6 +730,7 @@ class ViewerState(QObject):
     onProtocolMarkersChanged = Signal()
     onLiveConfigChanged = Signal()
     onChannelRolesChanged = Signal()
+    onLiveTelemetryChanged = Signal(dict)
 
     @staticmethod
     def _default_visual_settings() -> Dict[str, Any]:
@@ -801,6 +804,11 @@ class ViewerState(QObject):
         # Live streaming state attributes
         self.is_streaming: bool = False
         self.follow_live: bool = True
+        self._live_session_dirty: bool = False
+        self._live_session_elapsed_s: float = 0.0
+        self._live_session_started_mono: Optional[float] = None
+        self._follow_live_paused_count: Optional[int] = None
+        self.live_telemetry: Dict[str, Any] = {}
         self.auto_track_enabled: bool = False
         self.auto_switch_unit_channel: bool = False
         self.hide_view_top_bars: bool = False
@@ -1655,6 +1663,8 @@ class ViewerState(QObject):
                 )
                 self.segment.events.append(new_ev)
 
+        if self.has_live_session():
+            self._live_session_dirty = True
         self.onProtocolMarkersChanged.emit()
         self.onEventsUpdated.emit()
         return dict(marker)
@@ -2058,6 +2068,9 @@ class ViewerState(QObject):
             latest_idx = self.get_latest_event_idx()
             if latest_idx is None or stimno >= latest_idx:
                 sg._consecutive_misses = 0
+
+        if self.has_live_session():
+            self._live_session_dirty = True
 
         self.onUnitChange.emit(stimno)
         self.onNewSpikeEvents.emit(unit_idx)
@@ -2722,13 +2735,30 @@ class ViewerState(QObject):
 
     def set_follow_live(self, follow: bool):
         """Enables or disables following live new events. When enabled, syncs to latest index."""
+        was_following = bool(getattr(self, "follow_live", True))
         self.follow_live = bool(follow)
-        if self.follow_live:
+        if not self.follow_live:
+            if was_following or self._follow_live_paused_count is None:
+                self._follow_live_paused_count = (
+                    len(self.event_signal) if self.event_signal is not None else 0
+                )
+        else:
+            self._follow_live_paused_count = None
             latest = self.get_latest_event_idx()
             if latest is not None and self.stimno != latest:
                 self.setStimNo(latest, user_set=False)
         self.onFollowLiveChanged.emit(self.follow_live)
         self.onFollowLiveEventsChanged.emit(self.follow_live)
+
+    def get_sweeps_since_pause(self) -> int:
+        """Return number of sweeps arrived since follow_live was paused."""
+        if (
+            not self.follow_live
+            and self._follow_live_paused_count is not None
+            and self.event_signal is not None
+        ):
+            return max(0, len(self.event_signal) - self._follow_live_paused_count)
+        return 0
 
     def set_follow_live_events(self, enable: bool):
         self.set_follow_live(enable)
@@ -2738,6 +2768,9 @@ class ViewerState(QObject):
         # If the user manually sets (e.g. with arrow keys), stop tracing the event
         if user_set and getattr(self, "follow_live", False):
             self.follow_live = False
+            self._follow_live_paused_count = (
+                len(self.event_signal) if self.event_signal is not None else 0
+            )
             self.onFollowLiveChanged.emit(False)
             self.onFollowLiveEventsChanged.emit(False)
 
@@ -4544,6 +4577,163 @@ class ViewerState(QObject):
             )
         )
 
+    def has_unsaved_live_data(self) -> bool:
+        """Return True if a live session has unsaved sweeps, markers, or spike annotations."""
+        if not self.has_live_session() or not bool(getattr(self, "_live_session_dirty", False)):
+            return False
+        has_sweeps = self.event_signal is not None and len(self.event_signal) > 0
+        has_markers = bool(getattr(self, "protocol_markers", None))
+        has_spikes = any(
+            (getattr(sg, "event", None) is not None and len(sg.event) > 0)
+            or (
+                getattr(sg, "idx_arr", None) is not None
+                and any(x is not None for x in sg.idx_arr)
+            )
+            for sg in (getattr(self, "spike_groups", None) or [])
+        )
+        return bool(has_sweeps or has_markers or has_spikes)
+
+    def mark_session_saved(self) -> None:
+        """Mark the current live session as saved and remove any live checkpoint file."""
+        self._live_session_dirty = False
+        self.clear_live_checkpoint()
+
+    def get_live_elapsed_s(self) -> float:
+        """Return accumulated active streaming duration in seconds."""
+        elapsed = float(getattr(self, "_live_session_elapsed_s", 0.0) or 0.0)
+        started = getattr(self, "_live_session_started_mono", None)
+        if started is not None:
+            elapsed += max(0.0, time.monotonic() - started)
+        return float(elapsed)
+
+    def update_live_telemetry(self, stats: Dict[str, Any]) -> None:
+        """Merge live telemetry stats, attach elapsed_s, and emit onLiveTelemetryChanged."""
+        if not hasattr(self, "live_telemetry") or not isinstance(self.live_telemetry, dict):
+            self.live_telemetry = {}
+        if stats:
+            self.live_telemetry.update(stats)
+        self.live_telemetry["elapsed_s"] = self.get_live_elapsed_s()
+        self.onLiveTelemetryChanged.emit(dict(self.live_telemetry))
+
+    def get_live_checkpoint_path(self) -> Path:
+        """Return the path for the lightweight live session recovery checkpoint file."""
+        try:
+            cache_dir = Path(live_cache_dir())
+        except Exception:
+            cache_dir = Path(tempfile.gettempdir()) / "spikespy_live_cache"
+        return cache_dir / "live_checkpoint.json"
+
+    def save_live_checkpoint(
+        self, path: Optional[Union[str, Path]] = None
+    ) -> Optional[Path]:
+        """Atomically write a lightweight JSON checkpoint of the current live session."""
+        if self.event_signal is not None and len(self.event_signal) > 0:
+            stim_arr = (
+                self.event_signal.rescale(pq.s).magnitude
+                if hasattr(self.event_signal, "rescale")
+                else np.asarray(self.event_signal, dtype=np.float64)
+            )
+            stim_times_s = [
+                float(x) for x in np.asarray(stim_arr, dtype=np.float64).ravel()
+            ]
+        else:
+            stim_times_s = []
+
+        protocol_markers = self.get_protocol_markers()
+
+        units: List[Dict[str, Any]] = []
+        for idx, sg in enumerate(getattr(self, "spike_groups", None) or []):
+            ev = getattr(sg, "event", None)
+            name = str(getattr(ev, "name", None) or f"unit_{idx}")
+            if ev is not None and len(ev) > 0:
+                ev_arr = (
+                    ev.rescale(pq.s).magnitude
+                    if hasattr(ev, "rescale")
+                    else np.asarray(ev, dtype=np.float64)
+                )
+                spike_times_s = [
+                    float(x) for x in np.asarray(ev_arr, dtype=np.float64).ravel()
+                ]
+            else:
+                spike_times_s = []
+            units.append(
+                {
+                    "name": name,
+                    "channel": str(getattr(sg, "channel", "") or ""),
+                    "neighbor_channels": [
+                        str(c) for c in (getattr(sg, "neighbor_channels", None) or [])
+                    ],
+                    "fibre_type": str(getattr(sg, "fibre_type", "") or ""),
+                    "notes": str(getattr(sg, "notes", "") or ""),
+                    "spike_times_s": spike_times_s,
+                }
+            )
+
+        n_sweeps = len(stim_times_s)
+        if n_sweeps == 0 and not protocol_markers and not any(u["spike_times_s"] for u in units):
+            return None
+
+        sr_src = self.sampling_rate
+        if sr_src is None and self.analog_signal is not None:
+            sr_src = getattr(self.analog_signal, "sampling_rate", None)
+        if sr_src is not None:
+            sampling_rate = (
+                float(sr_src.rescale(pq.Hz).magnitude)
+                if hasattr(sr_src, "rescale")
+                else float(sr_src)
+            )
+        else:
+            sampling_rate = 0.0
+
+        ws_src = self.window_size
+        if ws_src is not None:
+            window_size_s = (
+                float(ws_src.rescale(pq.s).magnitude)
+                if hasattr(ws_src, "rescale")
+                else float(ws_src)
+            )
+        else:
+            window_size_s = 0.0
+
+        payload = {
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sampling_rate": sampling_rate,
+            "window_size_s": window_size_s,
+            "n_sweeps": int(n_sweeps),
+            "stim_times_s": stim_times_s,
+            "protocol_markers": protocol_markers,
+            "units": units,
+        }
+
+        target_path = Path(path) if path is not None else self.get_live_checkpoint_path()
+        tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp_path, target_path)
+            return target_path
+        except Exception:
+            logger.exception("Failed to save live session checkpoint to %s", target_path)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return None
+
+    def clear_live_checkpoint(self) -> None:
+        """Remove the live session checkpoint file if it exists."""
+        checkpoint_path = self.get_live_checkpoint_path()
+        try:
+            checkpoint_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning(
+                "Failed to remove live checkpoint file %s", checkpoint_path, exc_info=True
+            )
+
     def resume_live_session(self):
         """
         Resumes an existing live session without wiping recorded sweeps or spike annotations.
@@ -4551,6 +4741,8 @@ class ViewerState(QObject):
         if not self.has_live_session():
             return
         self.is_streaming = True
+        if self._live_session_started_mono is None:
+            self._live_session_started_mono = time.monotonic()
         self._last_live_emitted_stimno = None
         self._sync_stim_times_buffer()
         if hasattr(self, "frame_scheduler") and self.frame_scheduler is not None:
@@ -4568,6 +4760,12 @@ class ViewerState(QObject):
         self._live_erp_buffer = None
         self._live_aux_erp_buffers = {}
         self._live_channel_signals = {}
+        self._live_session_dirty = False
+        self._live_session_elapsed_s = 0.0
+        self._live_session_started_mono = None
+        self._follow_live_paused_count = None
+        self.live_telemetry = {}
+        self.clear_live_checkpoint()
         self.segment = None
         self.clear_candidates(emit=False)
         self.analog_signal = None
@@ -4598,6 +4796,12 @@ class ViewerState(QObject):
         if resume and self.has_live_session():
             self.resume_live_session()
             return
+
+        self._live_session_dirty = False
+        self._live_session_elapsed_s = 0.0
+        self._live_session_started_mono = time.monotonic()
+        self._follow_live_paused_count = None if self.follow_live else 0
+        self.live_telemetry = {}
 
         chosen_pre_ms = (
             pre_ms
@@ -4713,6 +4917,11 @@ class ViewerState(QObject):
         channel signals, and spike annotations for viewing, editing, saving, or resuming.
         """
         self.flush_live_frame()
+        if self._live_session_started_mono is not None:
+            self._live_session_elapsed_s += max(
+                0.0, time.monotonic() - self._live_session_started_mono
+            )
+            self._live_session_started_mono = None
         self.is_streaming = False
         if hasattr(self, "ui_watchdog") and self.ui_watchdog is not None:
             self.ui_watchdog.stop()
@@ -4914,6 +5123,7 @@ class ViewerState(QObject):
         Append a new stimulus sweep to the live session.
         Supports 1D (window_samples,) and 2D (n_channels, window_samples) waveforms.
         """
+        self._live_session_dirty = True
         if isinstance(stim_timestamp, (int, float)):
             stim_ts_q = stim_timestamp * pq.s
         else:
@@ -5501,6 +5711,7 @@ class ViewerState(QObject):
                     for i, lat_val in zip(idx[win_mask], lat_samples):
                         sg.idx_arr[int(i)] = (int(lat_val), 1)
 
+        self._live_session_dirty = True
         self.onNewSpikeEvents.emit(unit_idx)
         self.onEventsUpdated.emit()
 

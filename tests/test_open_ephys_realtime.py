@@ -165,13 +165,16 @@ def test_open_ephys_mock_server_and_bidirectional_sync(qtbot):
 
         # 3. Annotate a unit in SpikeSpy and verify bidirectional sync to Open Ephys HTTP server
         state.setUnit(750, stimno=0)
-        assert len(server.received_messages) >= 1
+        qtbot.waitUntil(
+            lambda: len(server.received_messages) >= 1
+            and len(server.received_processor_configs) >= 1,
+            timeout=2000,
+        )
         last_msg = json.loads(server.received_messages[-1]["text"])
         assert last_msg["source"] == "SpikeSpy"
         assert last_msg["spikeSampleLatency"] == 750
         assert "channel" in last_msg
         assert "neighbor_channels" in last_msg
-        assert len(server.received_processor_configs) >= 1
         assert server.received_processor_configs[-1]["processor_id"] == 103
 
         live_view.stop_stream()

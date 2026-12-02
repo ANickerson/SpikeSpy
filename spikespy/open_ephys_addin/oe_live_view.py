@@ -17,6 +17,7 @@ import quantities as pq
 from neo import AnalogSignal, Event, Segment
 from PySide6.QtCore import Qt, QSignalBlocker, QTimer, Slot
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -65,6 +66,7 @@ class OpenEphysLiveView(QWidget):
         self._is_streaming = False
 
         self._sweep_queue: Deque[Dict[str, Any]] = deque(maxlen=256)
+        self._queue_dropped_sweeps: int = 0
         self._sweep_drain_timer = QTimer(self)
         self._sweep_drain_timer.setSingleShot(True)
         self._sweep_drain_timer.setInterval(0)
@@ -78,6 +80,12 @@ class OpenEphysLiveView(QWidget):
         self._last_synced_annotation_key = None
         self._syncing_follow_live = False
         self._syncing_live_config = False
+        self._auto_configure_pending = False
+        self._pending_stim_voltage_msg: Optional[str] = None
+
+        self._inline_notice_timer = QTimer(self)
+        self._inline_notice_timer.setSingleShot(True)
+        self._inline_notice_timer.setInterval(5000)
 
         # Replay of an already-loaded recording through the live pipeline.
         self._is_replaying = False
@@ -106,6 +114,7 @@ class OpenEphysLiveView(QWidget):
         self._init_ui()
         self._init_controller()
         self._connect_state_signals()
+        self._update_session_param_locks()
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -155,7 +164,70 @@ class OpenEphysLiveView(QWidget):
 
         conn_vbox.addWidget(self.status_summary_bar)
 
-        conn_grid = QGridLayout()
+        # Inline signal quality & trigger health strip (visible when streaming or stats arrive)
+        self.signal_health_bar = QFrame()
+        self.signal_health_bar.setFrameShape(QFrame.StyledPanel)
+        self.signal_health_bar.setStyleSheet(
+            "QFrame { border: 1px solid rgba(128, 128, 128, 0.25); "
+            "border-radius: 4px; background-color: rgba(128, 128, 128, 0.05); }"
+        )
+        health_vbox = QVBoxLayout(self.signal_health_bar)
+        health_vbox.setContentsMargins(6, 4, 6, 4)
+        health_vbox.setSpacing(2)
+
+        health_top_row = QHBoxLayout()
+        health_top_row.setContentsMargins(0, 0, 0, 0)
+        health_top_row.setSpacing(6)
+        self.lbl_stream_health = QLabel("○ No Data")
+        self.lbl_stream_health.setStyleSheet(
+            "color: gray; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+        )
+        self.lbl_dropped_sweeps = QLabel("")
+        self.lbl_dropped_sweeps.setStyleSheet(
+            "color: #d9534f; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+        )
+        self.lbl_dropped_sweeps.setVisible(False)
+        self.btn_quick_force_trigger = QPushButton("⚡ Trigger")
+        self.btn_quick_force_trigger.setToolTip(
+            "Force a manual stimulus trigger sweep immediately"
+        )
+        self.btn_quick_force_trigger.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.btn_quick_force_trigger.clicked.connect(self._on_quick_force_trigger)
+        health_top_row.addWidget(self.lbl_stream_health)
+        health_top_row.addWidget(self.lbl_dropped_sweeps)
+        health_top_row.addStretch()
+        health_top_row.addWidget(self.btn_quick_force_trigger)
+        health_vbox.addLayout(health_top_row)
+
+        self.lbl_signal_quality = QLabel("Vp-p: -- uV | RMS: -- uV")
+        self.lbl_signal_quality.setStyleSheet(
+            "color: #555; font-size: 11px; border: none; background: transparent;"
+        )
+        health_vbox.addWidget(self.lbl_signal_quality)
+        self.signal_health_bar.setVisible(False)
+        conn_vbox.addWidget(self.signal_health_bar)
+
+        # Dismissible / auto-hiding inline notice banner (replaces modal popups during live ops)
+        self.lbl_inline_notice = QLabel("")
+        self.lbl_inline_notice.setWordWrap(True)
+        self.lbl_inline_notice.setVisible(False)
+        self._inline_notice_timer.timeout.connect(self.lbl_inline_notice.hide)
+        conn_vbox.addWidget(self.lbl_inline_notice)
+
+        # Collapsible connection settings toggle + container
+        self.btn_toggle_conn_settings = QPushButton("Connection Settings ▴")
+        self.btn_toggle_conn_settings.setCheckable(True)
+        self.btn_toggle_conn_settings.setChecked(True)
+        self.btn_toggle_conn_settings.setStyleSheet(
+            "text-align: left; padding: 3px 6px; font-size: 11px;"
+        )
+        self.btn_toggle_conn_settings.toggled.connect(
+            self.set_connection_settings_expanded
+        )
+        conn_vbox.addWidget(self.btn_toggle_conn_settings)
+
+        self.conn_settings_widget = QWidget(self.conn_group)
+        conn_grid = QGridLayout(self.conn_settings_widget)
         conn_grid.setContentsMargins(0, 0, 0, 0)
         conn_grid.setHorizontalSpacing(8)
         conn_grid.setVerticalSpacing(4)
@@ -189,6 +261,12 @@ class OpenEphysLiveView(QWidget):
             self._push_live_config_to_state
         )
 
+        self.btn_auto_configure_oe = QPushButton("Auto-Configure from OE")
+        self.btn_auto_configure_oe.setToolTip(
+            "Query Open Ephys signal chain and automatically select the best stream mode and target processor"
+        )
+        self.btn_auto_configure_oe.clicked.connect(self._auto_configure_from_oe)
+
         conn_grid.addWidget(QLabel("Host:"), 0, 0)
         conn_grid.addWidget(self.edit_host, 0, 1)
         conn_grid.addWidget(QLabel("HTTP Port:"), 0, 2)
@@ -201,9 +279,10 @@ class OpenEphysLiveView(QWidget):
 
         conn_grid.addWidget(QLabel("Stream Mode:"), 2, 0)
         conn_grid.addWidget(self.combo_stream_mode, 2, 1, 1, 3)
+        conn_grid.addWidget(self.btn_auto_configure_oe, 3, 0, 1, 4)
         conn_grid.setColumnStretch(1, 1)
         conn_grid.setColumnStretch(3, 1)
-        conn_vbox.addLayout(conn_grid)
+        conn_vbox.addWidget(self.conn_settings_widget)
 
         self.btn_toggle_stream = QPushButton("Start Live Stream")
         self.btn_toggle_stream.setStyleSheet("font-weight: bold; padding: 6px;")
@@ -356,8 +435,14 @@ class OpenEphysLiveView(QWidget):
         self.btn_query_chain.clicked.connect(self._query_signal_chain)
         self.btn_toggle_oe_acq = QPushButton("Start OE Acquisition")
         self.btn_toggle_oe_acq.clicked.connect(self._toggle_oe_acquisition)
+        self.btn_toggle_oe_record = QPushButton("● Record OE")
+        self.btn_toggle_oe_record.setToolTip(
+            "Start or stop Open Ephys disk recording via HTTP API"
+        )
+        self.btn_toggle_oe_record.clicked.connect(self.toggle_oe_recording)
         btn_hlayout.addWidget(self.btn_query_chain)
         btn_hlayout.addWidget(self.btn_toggle_oe_acq)
+        btn_hlayout.addWidget(self.btn_toggle_oe_record)
 
         volt_hlayout = QHBoxLayout()
         self.spin_stim_volt = QDoubleSpinBox()
@@ -567,11 +652,109 @@ class OpenEphysLiveView(QWidget):
         if hasattr(self, "lbl_summary_sweeps") and hasattr(self, "lbl_sweeps_count"):
             self.lbl_summary_sweeps.setText(f"Sweeps: {self.lbl_sweeps_count.text()}")
 
+    def set_connection_settings_expanded(self, expanded: bool):
+        """Expand or collapse the connection settings grid (Host/Ports/Stream Mode)."""
+        expanded = bool(expanded)
+        if hasattr(self, "conn_settings_widget"):
+            self.conn_settings_widget.setVisible(expanded)
+        if hasattr(self, "btn_toggle_conn_settings"):
+            with QSignalBlocker(self.btn_toggle_conn_settings):
+                self.btn_toggle_conn_settings.setChecked(expanded)
+                self.btn_toggle_conn_settings.setText(
+                    "Connection Settings ▴" if expanded else "Connection Settings ▾"
+                )
+
+    def _show_inline_notice(self, message: str, level: str = "info"):
+        """Show a non-blocking auto-hiding inline notice banner inside conn_group."""
+        if not hasattr(self, "lbl_inline_notice"):
+            return
+        lvl = str(level or "info").lower()
+        if lvl in ("error", "danger"):
+            style = (
+                "background-color: rgba(217, 83, 79, 0.16); color: #a94442; "
+                "border: 1px solid rgba(217, 83, 79, 0.45);"
+            )
+        elif lvl in ("warning", "warn"):
+            style = (
+                "background-color: rgba(217, 130, 43, 0.16); color: #8a5315; "
+                "border: 1px solid rgba(217, 130, 43, 0.45);"
+            )
+        elif lvl in ("success", "ok"):
+            style = (
+                "background-color: rgba(43, 122, 43, 0.14); color: #2b7a2b; "
+                "border: 1px solid rgba(43, 122, 43, 0.4);"
+            )
+        else:
+            style = (
+                "background-color: rgba(43, 92, 143, 0.12); color: #2b5c8f; "
+                "border: 1px solid rgba(43, 92, 143, 0.35);"
+            )
+        self.lbl_inline_notice.setStyleSheet(
+            f"{style} border-radius: 3px; padding: 4px 6px; font-size: 11px;"
+        )
+        self.lbl_inline_notice.setText(str(message))
+        self.lbl_inline_notice.setVisible(True)
+        self._inline_notice_timer.start(5000)
+
+    @Slot()
+    def _on_quick_force_trigger(self):
+        """Force a manual stimulus trigger sweep on the active stream worker."""
+        if self.worker is None or not hasattr(self.worker, "force_trigger"):
+            self._show_inline_notice(
+                "Start the live stream before forcing a trigger.", level="warning"
+            )
+            return
+        ok = bool(self.worker.force_trigger())
+        if ok:
+            self._show_inline_notice("Manual trigger sent.", level="success")
+        else:
+            self._show_inline_notice(
+                "Force trigger unavailable (no buffered data yet or sliced plugin mode).",
+                level="warning",
+            )
+
+    def _update_session_param_locks(self):
+        """Lock sweep window & pre-stimulus spinboxes while live sweeps are recorded."""
+        has_live = (
+            self.state is not None
+            and hasattr(self.state, "has_live_session")
+            and bool(self.state.has_live_session())
+        )
+        sweeps_count = (
+            len(self.state.event_signal)
+            if self.state is not None
+            and getattr(self.state, "event_signal", None) is not None
+            else 0
+        )
+        locked = has_live and sweeps_count > 0
+        lock_tip = (
+            "Window & pre-stimulus times are locked while sweeps are recorded. "
+            "Click 'New / Clear Session' to change."
+            if locked
+            else ""
+        )
+        if hasattr(self, "spin_window_ms"):
+            self.spin_window_ms.setEnabled(not locked)
+            self.spin_window_ms.setToolTip(lock_tip)
+        if hasattr(self, "spin_pre_ms"):
+            self.spin_pre_ms.setEnabled(not locked)
+            self.spin_pre_ms.setToolTip(lock_tip)
+
     def _init_controller(self):
         host = self.edit_host.text().strip()
         port = self.spin_http_port.value()
         self.controller = OpenEphysController(host=host, port=port, parent=self)
         self.controller.statusChanged.connect(self._on_oe_status_changed)
+        if hasattr(self.controller, "streamerDiscovered"):
+            self.controller.streamerDiscovered.connect(self._on_streamer_discovered)
+        if hasattr(self.controller, "processorsQueried"):
+            self.controller.processorsQueried.connect(self._on_processors_queried)
+        if hasattr(self.controller, "messageSent"):
+            self.controller.messageSent.connect(self._on_oe_message_sent)
+        if hasattr(self.controller, "statusChangeCompleted"):
+            self.controller.statusChangeCompleted.connect(
+                self._on_oe_status_change_completed
+            )
 
     def _connect_state_signals(self):
         # When user annotates a unit in SpikeSpy, sync if enabled
@@ -1024,8 +1207,15 @@ class OpenEphysLiveView(QWidget):
                 pre_ms=self.spin_pre_ms.value(),
             )
 
+        self._queue_dropped_sweeps = 0
+        if hasattr(self, "lbl_dropped_sweeps"):
+            self.lbl_dropped_sweeps.setVisible(False)
+        if hasattr(self, "signal_health_bar"):
+            self.signal_health_bar.setVisible(True)
+
         self.worker.start()
         self._is_streaming = True
+        self.set_connection_settings_expanded(False)
         self.btn_toggle_stream.setText("Stop Live Stream")
         self.btn_toggle_stream.setStyleSheet(
             "background-color: #d9534f; color: white; font-weight: bold; padding: 6px;"
@@ -1033,6 +1223,7 @@ class OpenEphysLiveView(QWidget):
         self.lbl_status.setText(f"◌ Connecting ({host}:{data_port})...")
         self.lbl_status.setStyleSheet("color: #d9822b; font-weight: bold;")
         self._sync_header_summary()
+        self._update_session_param_locks()
 
     def stop_stream(self):
         self._cancel_replay()
@@ -1058,6 +1249,7 @@ class OpenEphysLiveView(QWidget):
         self.btn_toggle_stream.setStyleSheet("font-weight: bold; padding: 6px;")
         self.lbl_status.setStyleSheet("color: gray; font-weight: bold;")
         self._sync_header_summary()
+        self._update_session_param_locks()
 
     @Slot()
     def reset_session(self):
@@ -1084,6 +1276,10 @@ class OpenEphysLiveView(QWidget):
         if self._is_streaming:
             self.stop_stream()
 
+        self._queue_dropped_sweeps = 0
+        if hasattr(self, "lbl_dropped_sweeps"):
+            self.lbl_dropped_sweeps.setVisible(False)
+
         active_chans = self._parse_active_channels()
         if hasattr(self.state, "start_live_session"):
             self.state.start_live_session(
@@ -1103,6 +1299,7 @@ class OpenEphysLiveView(QWidget):
         self.lbl_status.setText("○ Ready (New Session)")
         self.lbl_status.setStyleSheet("color: gray; font-weight: bold;")
         self._sync_header_summary()
+        self._update_session_param_locks()
 
     # -------------------------------------------------------------
     # Replay of the currently loaded recording
@@ -1128,6 +1325,23 @@ class OpenEphysLiveView(QWidget):
         """
         if self._is_replaying:
             return
+        if (
+            self.state is not None
+            and hasattr(self.state, "has_unsaved_live_data")
+            and self.state.has_unsaved_live_data()
+        ):
+            app = QApplication.instance()
+            platform_name = app.platformName().lower() if app is not None else ""
+            if platform_name != "offscreen":
+                reply = QMessageBox.question(
+                    self,
+                    "Unsaved Live Session",
+                    "You have unsaved live recording data. Starting replay will replace the current live session.\n\nContinue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
         if self._is_streaming:
             self.stop_stream()
 
@@ -1791,6 +2005,11 @@ class OpenEphysLiveView(QWidget):
         If multiple sweeps queue up while the GUI thread is busy rendering multiple windows,
         they are drained in a batch where intermediate sweeps skip redundant UI signal emissions.
         """
+        if (
+            self._sweep_queue.maxlen is not None
+            and len(self._sweep_queue) >= self._sweep_queue.maxlen
+        ):
+            self._queue_dropped_sweeps += 1
         self._sweep_queue.append(payload)
         if len(self._sweep_queue) == 1 and not self._sweep_drain_timer.isActive():
             # Process first sweep immediately if not already in a drain batch
@@ -1901,6 +2120,9 @@ class OpenEphysLiveView(QWidget):
                 total_sweeps = len(self.state.event_signal)
                 if total_sweeps > 0 and self.state.stimno != total_sweeps - 1:
                     self.state.setStimNo(total_sweeps - 1, user_set=False)
+
+        if emit_signals and hasattr(self, "spin_window_ms") and self.spin_window_ms.isEnabled():
+            self._update_session_param_locks()
 
     def _fallback_append_sweep(
         self, waveform: np.ndarray, stim_ts: float, sample_rate: float
@@ -2037,6 +2259,46 @@ class OpenEphysLiveView(QWidget):
         freq = stats.get("last_stim_freq_hz", 0.0)
         self.lbl_stim_freq.setText(f"{freq:.2f} Hz")
 
+        # Update inline signal quality & trigger health strip
+        if hasattr(self, "signal_health_bar"):
+            self.signal_health_bar.setVisible(True)
+        stream_health = str(stats.get("stream_health", "no_data") or "no_data")
+        if hasattr(self, "lbl_stream_health"):
+            if stream_health == "receiving_sweeps":
+                self.lbl_stream_health.setText("● Receiving Sweeps")
+                self.lbl_stream_health.setStyleSheet(
+                    "color: #2b7a2b; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+                )
+            elif stream_health == "data_no_triggers":
+                self.lbl_stream_health.setText("◌ Data OK – Waiting for Triggers")
+                self.lbl_stream_health.setStyleSheet(
+                    "color: #d9822b; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+                )
+            else:
+                self.lbl_stream_health.setText("○ No Data")
+                self.lbl_stream_health.setStyleSheet(
+                    "color: #a94442; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+                )
+
+        vpp = stats.get("vpp_uv")
+        rms = stats.get("rms_uv")
+        if hasattr(self, "lbl_signal_quality"):
+            vpp_str = f"{float(vpp):.1f} uV" if vpp is not None else "-- uV"
+            rms_str = f"{float(rms):.1f} uV" if rms is not None else "-- uV"
+            self.lbl_signal_quality.setText(f"Vp-p: {vpp_str} | RMS: {rms_str}")
+
+        worker_dropped = int(stats.get("dropped_sweeps", 0) or 0)
+        total_dropped = worker_dropped + int(getattr(self, "_queue_dropped_sweeps", 0))
+        if hasattr(self, "lbl_dropped_sweeps"):
+            if total_dropped > 0:
+                self.lbl_dropped_sweeps.setText(f"⚠ Dropped: {total_dropped}")
+                self.lbl_dropped_sweeps.setStyleSheet(
+                    "color: #d9534f; font-size: 11px; font-weight: bold; border: none; background: transparent;"
+                )
+                self.lbl_dropped_sweeps.setVisible(True)
+            else:
+                self.lbl_dropped_sweeps.setVisible(False)
+
         plugin_conn = stats.get("plugin_connected", False)
         plugin_info = stats.get("plugin_info")
         if plugin_conn:
@@ -2049,9 +2311,22 @@ class OpenEphysLiveView(QWidget):
             elif "Detected" not in self.lbl_plugin_detected.text() and "SpikeSpy" not in self.lbl_plugin_detected.text():
                 self.lbl_plugin_detected.setText("● Connected")
                 self.lbl_plugin_detected.setStyleSheet("color: #2b7a2b; font-weight: bold;")
-        elif not self._is_streaming and self.controller and self.controller.get_status() == "DISCONNECTED":
+        elif (
+            not self._is_streaming
+            and self.controller is not None
+            and getattr(self.controller, "_last_status", "DISCONNECTED") == "DISCONNECTED"
+        ):
             self.lbl_plugin_detected.setText("○ Disconnected")
             self.lbl_plugin_detected.setStyleSheet("color: gray;")
+
+        if self.state is not None and hasattr(self.state, "update_live_telemetry"):
+            enriched_stats = dict(stats)
+            enriched_stats["queue_dropped_sweeps"] = int(
+                getattr(self, "_queue_dropped_sweeps", 0)
+            )
+            enriched_stats["dropped_sweeps"] = total_dropped
+            self.state.update_live_telemetry(enriched_stats)
+
         self._sync_header_summary()
 
     @Slot()
@@ -2089,14 +2364,10 @@ class OpenEphysLiveView(QWidget):
         self._diag_tick = getattr(self, "_diag_tick", 0) + 1
         # Periodically check Open Ephys GUI status and auto-discover plugin (every 2.0s / 4 ticks)
         if self._diag_tick % 4 == 0 and self.controller is not None:
-            oe_status = self.controller.get_status()
-            if oe_status != "DISCONNECTED":
-                if self.spin_target_proc.value() == 0:
-                    found_id = self.controller.find_spikespy_streamer_processor()
-                    if found_id is not None:
-                        self.spin_target_proc.setValue(found_id)
-                        self.lbl_plugin_detected.setText(f"● SpikeSpy Streamer (ID {found_id})")
-                        self.lbl_plugin_detected.setStyleSheet("color: #2b7a2b; font-weight: bold;")
+            if hasattr(self.controller, "poll_status_async"):
+                self.controller.poll_status_async(
+                    discover_streamer=(self.spin_target_proc.value() == 0)
+                )
 
     @Slot()
     def _show_ui_diagnostics_dialog(self):
@@ -2196,77 +2467,191 @@ class OpenEphysLiveView(QWidget):
     # -------------------------------------------------------------
     # Bidirectional controls
     # -------------------------------------------------------------
+    def _sync_controller_endpoint(self):
+        if self.controller is None:
+            return
+        self.controller.host = self.edit_host.text().strip()
+        self.controller.port = self.spin_http_port.value()
+
+    @Slot(object)
+    def _on_streamer_discovered(self, found_id: Any):
+        if found_id is None:
+            return
+        try:
+            pid = int(found_id)
+        except Exception:
+            return
+        if self.spin_target_proc.value() == 0:
+            self.spin_target_proc.setValue(pid)
+        self.lbl_plugin_detected.setText(f"● SpikeSpy Streamer (ID {pid})")
+        self.lbl_plugin_detected.setStyleSheet("color: #2b7a2b; font-weight: bold;")
+
     @Slot()
     def _query_signal_chain(self):
-        procs = self.controller.get_processors()
+        self._sync_controller_endpoint()
+        self._auto_configure_pending = False
+        if hasattr(self.controller, "query_processors_async"):
+            self._show_inline_notice("Querying Open Ephys signal chain...", level="info")
+            self.controller.query_processors_async()
+        else:
+            procs = self.controller.get_processors()
+            self._on_processors_queried(procs)
+
+    @Slot()
+    def _auto_configure_from_oe(self):
+        self._sync_controller_endpoint()
+        self._auto_configure_pending = True
+        if hasattr(self.controller, "query_processors_async"):
+            self._show_inline_notice("Auto-configuring from Open Ephys...", level="info")
+            self.controller.query_processors_async()
+        else:
+            procs = self.controller.get_processors()
+            self._on_processors_queried(procs)
+
+    @Slot(list)
+    def _on_processors_queried(self, procs: list):
+        auto_cfg = bool(self._auto_configure_pending)
+        self._auto_configure_pending = False
         if not procs:
-            QMessageBox.information(
-                self,
-                "Signal Chain",
+            self._show_inline_notice(
                 "No processors found or Open Ephys HTTP API unreachable.",
+                level="warning",
             )
             return
 
         found_streamer = None
-        lines = []
+        summary_parts = []
         for p in procs:
+            if not isinstance(p, dict):
+                continue
             p_id = p.get("id")
             p_name = p.get("name", "Processor")
             p_type = p.get("type", "")
-            lines.append(f"ID {p_id}: {p_name} ({p_type})")
+            summary_parts.append(f"ID {p_id}: {p_name}")
             if "spikespy" in str(p_name).lower() or "spikespy" in str(p_type).lower():
                 found_streamer = p_id
 
-        if found_streamer is not None and self.spin_target_proc.value() == 0:
-            self.spin_target_proc.setValue(found_streamer)
-            self.lbl_plugin_detected.setText(f"● SpikeSpy Streamer (ID {found_streamer})")
+        if found_streamer is not None:
+            if auto_cfg or self.spin_target_proc.value() == 0:
+                self.spin_target_proc.setValue(int(found_streamer))
+            self.lbl_plugin_detected.setText(
+                f"● SpikeSpy Streamer (ID {found_streamer})"
+            )
             self.lbl_plugin_detected.setStyleSheet("color: #2b7a2b; font-weight: bold;")
 
-        QMessageBox.information(
-            self,
-            "Open Ephys Signal Chain",
-            f"Active Processors ({len(procs)}):\n\n" + "\n".join(lines),
-        )
+        preview = ", ".join(summary_parts[:5])
+        if len(summary_parts) > 5:
+            preview += f" (+{len(summary_parts) - 5} more)"
+
+        if auto_cfg:
+            if found_streamer is not None:
+                self.combo_stream_mode.setCurrentIndex(1)
+                self._show_inline_notice(
+                    f"Auto-configured: SpikeSpy Streamer (ID {found_streamer}) -> Pre-Sliced Plugin mode.",
+                    level="success",
+                )
+            else:
+                self.combo_stream_mode.setCurrentIndex(0)
+                self._show_inline_notice(
+                    f"Auto-configured: Standard ZMQ mode ({len(procs)} processors: {preview}).",
+                    level="info",
+                )
+        else:
+            self._show_inline_notice(
+                f"Signal chain ({len(procs)} processors): {preview}",
+                level="info",
+            )
 
     @Slot()
     def _toggle_oe_acquisition(self):
-        status = self.controller.get_status()
-        if status in ("ACQUIRE", "RECORD"):
-            ok = self.controller.set_status("IDLE")
-            if ok:
-                self.btn_toggle_oe_acq.setText("Start OE Acquisition")
+        self._sync_controller_endpoint()
+        cur = str(getattr(self.controller, "_last_status", "DISCONNECTED")).upper()
+        target = "IDLE" if cur in ("ACQUIRE", "RECORD") else "ACQUIRE"
+        if hasattr(self.controller, "set_status_async"):
+            self.controller.set_status_async(target)
         else:
-            ok = self.controller.set_status("ACQUIRE")
-            if ok:
-                self.btn_toggle_oe_acq.setText("Stop OE Acquisition")
+            self.controller.set_status(target)
+
+    @Slot()
+    def toggle_oe_recording(self):
+        self._sync_controller_endpoint()
+        cur = str(getattr(self.controller, "_last_status", "DISCONNECTED")).upper()
+        target = "IDLE" if cur == "RECORD" else "RECORD"
+        if hasattr(self.controller, "set_status_async"):
+            self.controller.set_status_async(target)
+        else:
+            self.controller.set_status(target)
+
+    @Slot(str, bool)
+    def _on_oe_status_change_completed(self, mode: str, ok: bool):
+        if ok:
+            self._show_inline_notice(f"Open Ephys mode set to {mode}.", level="success")
+        else:
+            self._show_inline_notice(
+                f"Failed to set Open Ephys mode to {mode}.", level="warning"
+            )
 
     @Slot(str)
     def _on_oe_status_changed(self, status: str):
-        if status in ("ACQUIRE", "RECORD"):
+        status_upper = str(status or "").upper()
+        if status_upper == "RECORD":
             self.btn_toggle_oe_acq.setText("Stop OE Acquisition")
-            color = "#2b7a2b" if status == "ACQUIRE" else "#d9534f"
-            self.lbl_oe_gui_status.setText(f"● {status}")
-            self.lbl_oe_gui_status.setStyleSheet(f"color: {color}; font-weight: bold;")
-        elif status == "IDLE":
+            if hasattr(self, "btn_toggle_oe_record"):
+                self.btn_toggle_oe_record.setText("■ Stop OE Recording")
+                self.btn_toggle_oe_record.setStyleSheet(
+                    "background-color: #d9534f; color: white; font-weight: bold;"
+                )
+            self.lbl_oe_gui_status.setText("● RECORD")
+            self.lbl_oe_gui_status.setStyleSheet("color: #d9534f; font-weight: bold;")
+        elif status_upper == "ACQUIRE":
+            self.btn_toggle_oe_acq.setText("Stop OE Acquisition")
+            if hasattr(self, "btn_toggle_oe_record"):
+                self.btn_toggle_oe_record.setText("● Record OE")
+                self.btn_toggle_oe_record.setStyleSheet("")
+            self.lbl_oe_gui_status.setText("● ACQUIRE")
+            self.lbl_oe_gui_status.setStyleSheet("color: #2b7a2b; font-weight: bold;")
+        elif status_upper == "IDLE":
             self.btn_toggle_oe_acq.setText("Start OE Acquisition")
+            if hasattr(self, "btn_toggle_oe_record"):
+                self.btn_toggle_oe_record.setText("● Record OE")
+                self.btn_toggle_oe_record.setStyleSheet("")
             self.lbl_oe_gui_status.setText("◌ IDLE")
             self.lbl_oe_gui_status.setStyleSheet("color: #d9822b; font-weight: bold;")
         else:
             self.btn_toggle_oe_acq.setText("Start OE Acquisition")
+            if hasattr(self, "btn_toggle_oe_record"):
+                self.btn_toggle_oe_record.setText("● Record OE")
+                self.btn_toggle_oe_record.setStyleSheet("")
             self.lbl_oe_gui_status.setText("○ Disconnected")
             self.lbl_oe_gui_status.setStyleSheet("color: gray; font-weight: bold;")
         self._sync_header_summary()
 
     @Slot()
     def _send_stim_voltage(self):
+        self._sync_controller_endpoint()
         v = self.spin_stim_volt.value()
         msg = f"setStimVoltage: {v}"
-        ok = self.controller.send_message(msg)
-        if ok:
-            QMessageBox.information(self, "Stimulus Voltage", f"Sent: {msg}")
+        self._pending_stim_voltage_msg = msg
+        if hasattr(self.controller, "send_message_async"):
+            self.controller.send_message_async(msg)
         else:
-            QMessageBox.warning(
-                self, "Stimulus Voltage", "Failed to send message to Open Ephys."
+            ok = bool(self.controller.send_message(msg))
+            if self._pending_stim_voltage_msg == msg:
+                self._on_oe_message_sent(msg, ok)
+
+    @Slot(str, bool)
+    def _on_oe_message_sent(self, text: str, success: bool):
+        if text != self._pending_stim_voltage_msg and not str(text).startswith(
+            "setStimVoltage:"
+        ):
+            return
+        if text == self._pending_stim_voltage_msg:
+            self._pending_stim_voltage_msg = None
+        if success:
+            self._show_inline_notice(f"Sent: {text}", level="success")
+        else:
+            self._show_inline_notice(
+                "Failed to send message to Open Ephys.", level="warning"
             )
 
     @Slot(dict)
@@ -2279,11 +2664,8 @@ class OpenEphysLiveView(QWidget):
             annotation_info.get("latency_samples"),
         )
         self._last_synced_annotation_key = dedup_key
-        is_automated = bool(annotation_info.get("automated", False))
-        if (
-            self._is_streaming
-            and is_automated
-            and hasattr(self.controller, "sync_unit_annotation_async")
+        if self._is_streaming and hasattr(
+            self.controller, "sync_unit_annotation_async"
         ):
             self.controller.sync_unit_annotation_async(annotation_info)
         else:
@@ -2370,6 +2752,7 @@ class OpenEphysLiveView(QWidget):
     def closeEvent(self, event):
         self._perf_timer.stop()
         self._sweep_drain_timer.stop()
+        self._inline_notice_timer.stop()
         self._sweep_queue.clear()
         self.stop_stream()
         if self._demo_server_process is not None:

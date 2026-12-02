@@ -468,6 +468,9 @@ class OpenEphysStreamWorker(QThread):
         self._sweeps_count = 0
         self._spikes_count = 0
         self._packets_count = 0
+        self._dropped_sweeps = 0
+        self._last_sweep_received = 0.0
+        self._last_stats_packets = 0
         self._last_stim_timestamp: Optional[float] = None
         self._stim_intervals: List[float] = []
 
@@ -973,6 +976,7 @@ class OpenEphysStreamWorker(QThread):
     def _queue_sweep_payload(self, payload: Dict[str, Any]):
         """Accumulate a sweep payload and flush in batches to reduce GUI wakeups."""
         self._sweeps_count += 1
+        self._last_sweep_received = time.time()
         self._pending_payloads.append(payload)
         self._flush_sweep_payloads()
 
@@ -1102,6 +1106,7 @@ class OpenEphysStreamWorker(QThread):
 
             last_heartbeat_time = 0.0
             last_stats_time = time.time()
+            self._last_stats_packets = self._packets_count
             heartbeat_pending = False
 
             while self._running:
@@ -1186,9 +1191,56 @@ class OpenEphysStreamWorker(QThread):
 
                 # Emit stats every 1 second
                 if now - last_stats_time >= 1.0:
+                    dt_stats = now - last_stats_time
                     avg_freq = 0.0
                     if len(self._stim_intervals) > 0:
                         avg_freq = 1.0 / np.mean(self._stim_intervals[-10:])
+
+                    packets_per_sec = (
+                        self._packets_count - self._last_stats_packets
+                    ) / max(dt_stats, 1e-3)
+
+                    vpp_uv: Optional[float] = None
+                    rms_uv: Optional[float] = None
+                    latest_s = self.ring_buffer.latest_sample
+                    earliest_s = self.ring_buffer.earliest_sample
+                    if (
+                        latest_s is not None
+                        and earliest_s is not None
+                        and self.ring_buffer.n_channels > 0
+                    ):
+                        win_samps = max(1, int(0.2 * self.sample_rate))
+                        start_s = max(earliest_s, latest_s - win_samps + 1)
+                        end_s = latest_s + 1
+                        ch = max(0, min(self.rec_channel, self.ring_buffer.n_channels - 1))
+                        seg_mat = self.ring_buffer.slice_channels(start_s, end_s, [ch])
+                        if seg_mat is not None and seg_mat.size > 0:
+                            seg_f = seg_mat[0].astype(np.float64, copy=False)
+                            vpp_uv = float(np.max(seg_f) - np.min(seg_f))
+                            rms_uv = float(np.sqrt(np.mean(seg_f * seg_f)))
+
+                    data_recent = (
+                        self._last_data_received > 0.0
+                        and (now - self._last_data_received) <= 3.5
+                    )
+                    sweep_recent = (
+                        self._sweeps_count > 0
+                        and self._last_sweep_received > 0.0
+                        and (now - self._last_sweep_received) <= 5.0
+                    )
+                    if not data_recent:
+                        stream_health = "no_data"
+                    elif sweep_recent or self.mode == "sliced_erp":
+                        stream_health = "receiving_sweeps"
+                    else:
+                        stream_health = "data_no_triggers"
+
+                    last_sweep_age_s = (
+                        max(0.0, now - self._last_sweep_received)
+                        if self._last_sweep_received > 0.0
+                        else -1.0
+                    )
+
                     self.statsUpdated.emit(
                         {
                             "sample_rate": self.sample_rate,
@@ -1199,8 +1251,18 @@ class OpenEphysStreamWorker(QThread):
                             "plugin_connected": self._plugin_connected,
                             "last_ping_s": (now - last_act) if last_act > 0 else -1.0,
                             "plugin_info": self._plugin_info,
+                            "vpp_uv": vpp_uv,
+                            "rms_uv": rms_uv,
+                            "packets_per_sec": float(packets_per_sec),
+                            "dropped_sweeps": int(self._dropped_sweeps),
+                            "n_channels_detected": int(
+                                self._stream_n_channels or self.ring_buffer.n_channels
+                            ),
+                            "last_sweep_age_s": float(last_sweep_age_s),
+                            "stream_health": stream_health,
                         }
                     )
+                    self._last_stats_packets = self._packets_count
                     last_stats_time = now
 
         except Exception as e:
@@ -1293,6 +1355,7 @@ class OpenEphysStreamWorker(QThread):
                 header = json.loads(header_str)
 
             if header is None:
+                self._dropped_sweeps += 1
                 return
 
             sample_rate = float(header.get("sample_rate", self.sample_rate))
@@ -1386,7 +1449,10 @@ class OpenEphysStreamWorker(QThread):
                     "sample_rate": sample_rate,
                 }
                 self._queue_sweep_payload(payload)
+            else:
+                self._dropped_sweeps += 1
         except Exception as e:
+            self._dropped_sweeps += 1
             logger.error("Failed to parse sliced ERP packet: %s", e)
 
     def _parse_raw_zmq_data_packet(self, parts: List[bytes]):
@@ -1836,6 +1902,7 @@ class OpenEphysStreamWorker(QThread):
         with self._pending_lock:
             if len(self._pending_sweeps) > 2000:
                 self._pending_sweeps.pop(0)
+                self._dropped_sweeps += 1
             self._pending_sweeps.append(pending)
 
     def _check_pending_sweeps(self):
@@ -1866,6 +1933,7 @@ class OpenEphysStreamWorker(QThread):
             # Cheap check first: do not copy data that cannot be complete yet.
             if end_samp > latest_samp:
                 if start_samp < earliest_samp:
+                    self._dropped_sweeps += 1
                     logger.warning(
                         "Sweep at sample %d dropped (before earliest_samp %d)",
                         sweep.stim_sample,
@@ -1887,6 +1955,7 @@ class OpenEphysStreamWorker(QThread):
                 continue
 
             if start_samp < earliest_samp:
+                self._dropped_sweeps += 1
                 logger.warning(
                     "Sweep at sample %d dropped (before earliest_samp %d)",
                     sweep.stim_sample,
@@ -1920,6 +1989,7 @@ class OpenEphysStreamWorker(QThread):
 
             active_matrix = self.ring_buffer.slice_channels(start_samp, end_samp, valid_chans)
             if active_matrix is None:
+                self._dropped_sweeps += 1
                 logger.warning(
                     "Sweep at sample %d dropped (before earliest_samp %d)",
                     sweep.stim_sample,

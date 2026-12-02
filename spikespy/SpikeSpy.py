@@ -1,6 +1,7 @@
 import cProfile
 import copy
 import sys
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from os import environ
@@ -26,6 +27,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
     QSettings,
+    QTimer,
 )
 from PySide6.QtGui import QAction, QColor, QShortcut, QKeySequence, QIcon, QPixmap
 from PySide6.QtWidgets import (
@@ -148,6 +150,16 @@ suggestors: Dict[str, UnitSuggestor] = {}
 class MdiView(QMainWindow):
     # signals
     loadFile = Signal(str, str)
+    _saveCompleted = Signal(str, bool, str)
+
+    _PROTOCOL_MARKER_PRESETS = (
+        "Baseline Start",
+        "2 Hz Tetanus Start",
+        "2 Hz Tetanus End",
+        "Recovery",
+        "Mechanical Stim",
+        "Patient Movement / Artifact",
+    )
 
     def _is_permanent_sidebar_dock(self, dw) -> bool:
         if dw is None:
@@ -735,6 +747,15 @@ class MdiView(QMainWindow):
             notify_view_selected(new, ensure_panel_visible=False)
 
     def closeEvent(self, event):
+        if not self._confirm_discard_unsaved_live_session("close"):
+            event.ignore()
+            return
+        timer = getattr(self, "_live_cockpit_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
         app = QApplication.instance()
         if app is not None:
             try:
@@ -855,7 +876,9 @@ class MdiView(QMainWindow):
         version = get_version("spikespy")
         self.setWindowTitle(f"SpikeSpy - {version}")
         self.state = state or ViewerState(**kwargs)
+        self._force_unsaved_prompt_in_tests = False
         self.loadFile.connect(self._dispatch_load_file)
+        self._saveCompleted.connect(self._on_save_completed)
         self.state.onFileLoaded.connect(self.updateRecents)
         self.state.onLoadNewFile.connect(
             lambda self=self: self.setWindowTitle(
@@ -1018,9 +1041,25 @@ class MdiView(QMainWindow):
 
         # 4. Live Cockpit Telemetry & Transport Bar
         self.toolbar.addSeparator()
+
+        self.btn_cockpit_stream = QPushButton("▶ Live", self)
+        self.btn_cockpit_stream.setToolTip("Start or stop the Open Ephys live stream")
+        self.btn_cockpit_stream.clicked.connect(lambda _checked=False: self._on_cockpit_stream_clicked())
+        self.toolbar.addWidget(self.btn_cockpit_stream)
+
+        self.btn_cockpit_oe_record = QPushButton("● Rec OE", self)
+        self.btn_cockpit_oe_record.setToolTip("Toggle Open Ephys GUI recording (RECORD / IDLE)")
+        self.btn_cockpit_oe_record.clicked.connect(lambda _checked=False: self._on_cockpit_oe_record_clicked())
+        self.toolbar.addWidget(self.btn_cockpit_oe_record)
+
         self.lbl_live_status_pill = QLabel("○ Offline", self)
         self.lbl_live_status_pill.setToolTip("Live acquisition status and current sweep index")
         self.toolbar.addWidget(self.lbl_live_status_pill)
+
+        self.lbl_live_telemetry = QLabel("", self)
+        self.lbl_live_telemetry.setToolTip("Live session elapsed time, stimulation frequency, stream health, and drop count")
+        self.lbl_live_telemetry.setVisible(False)
+        self.toolbar.addWidget(self.lbl_live_telemetry)
 
         self.btn_follow_live_pill = QPushButton("📡 Follow Live", self)
         self.btn_follow_live_pill.setCheckable(True)
@@ -1032,25 +1071,26 @@ class MdiView(QMainWindow):
         self.btn_add_marker = QToolButton(self)
         self.btn_add_marker.setText("🏷 + Marker (M) ▾")
         self.btn_add_marker.setPopupMode(QToolButton.MenuButtonPopup)
-        self.btn_add_marker.setToolTip("Add a protocol marker at the current stimulus sweep (M)")
+        self.btn_add_marker.setToolTip("Add a protocol marker at the current stimulus sweep (M / Ctrl+1..6)")
         self.btn_add_marker.clicked.connect(self.prompt_add_protocol_marker)
         marker_menu = QMenu(self.btn_add_marker)
-        for preset_label in (
-            "Baseline Start",
-            "2 Hz Tetanus Start",
-            "2 Hz Tetanus End",
-            "Recovery",
-            "Mechanical Stim",
-            "Patient Movement / Artifact",
-        ):
+        for preset_label in self._PROTOCOL_MARKER_PRESETS:
             marker_menu.addAction(
                 preset_label,
                 lambda _checked=False, lbl=preset_label: self.add_quick_protocol_marker(lbl),
             )
         marker_menu.addSeparator()
         marker_menu.addAction("Custom Marker (M)...", self.prompt_add_protocol_marker)
+        marker_menu.addSeparator()
+        self.marker_jump_menu = marker_menu.addMenu("Jump to Marker")
+        self.marker_jump_menu.aboutToShow.connect(self._populate_marker_jump_menu)
         self.btn_add_marker.setMenu(marker_menu)
         self.toolbar.addWidget(self.btn_add_marker)
+
+        self._live_checkpoint_tick_count = 0
+        self._live_cockpit_timer = QTimer(self)
+        self._live_cockpit_timer.setInterval(1000)
+        self._live_cockpit_timer.timeout.connect(self._on_live_cockpit_tick)
 
         for sig_name in (
             "onStreamStateChanged",
@@ -1058,6 +1098,7 @@ class MdiView(QMainWindow):
             "onStimNoChange",
             "onFollowLiveChanged",
             "onLoadNewFile",
+            "onLiveTelemetryChanged",
         ):
             sig = getattr(self.state, sig_name, None)
             if sig is not None and hasattr(sig, "connect"):
@@ -1441,6 +1482,16 @@ class MdiView(QMainWindow):
         )
         self.shortcut_marker.activated.connect(self.prompt_add_protocol_marker)
 
+        self.shortcut_protocol_markers = []
+        for idx, preset_label in enumerate(self._PROTOCOL_MARKER_PRESETS, start=1):
+            sc = QShortcut(
+                QKeySequence(f"Ctrl+{idx}"), self, context=Qt.ApplicationShortcut
+            )
+            sc.activated.connect(
+                lambda lbl=preset_label: self.add_quick_protocol_marker(lbl)
+            )
+            self.shortcut_protocol_markers.append(sc)
+
     def _active_viewer_state(self):
         """State backing the focused view (a container's local overlay if any)."""
         panel = getattr(self, "settings_panel", None)
@@ -1465,35 +1516,45 @@ class MdiView(QMainWindow):
         return False
 
     def _on_space_pressed(self):
-        if not self._toggle_follow_live():
-            state = self._active_viewer_state()
-            if state is not None:
-                state.setUnit(-1)
+        state = self._active_viewer_state()
+        if state is None:
+            return
+        is_live = bool(getattr(state, "is_streaming", False)) or (
+            hasattr(state, "has_live_session") and bool(state.has_live_session())
+        )
+        if is_live:
+            self._toggle_follow_live()
+        else:
+            state.setUnit(-1)
 
     def _on_backspace_pressed(self):
         s = self._active_viewer_state()
         if s is None:
             return
         if getattr(s, "is_streaming", False) and getattr(s, "follow_live", True):
+            sb = self.statusBar()
+            if sb is not None:
+                sb.showMessage("Pause Follow Live (Space) to delete spikes", 3000)
             return
         s.setUnit(None)
 
     def add_quick_protocol_marker(self, label: str, category: str = "protocol"):
         if self.state is not None and hasattr(self.state, "add_protocol_marker"):
-            return self.state.add_protocol_marker(
+            marker = self.state.add_protocol_marker(
                 label, stimno=self.state.stimno, category=category
             )
+            if marker is not None:
+                stimno = int(marker.get("stimno", getattr(self.state, "stimno", 0) or 0))
+                sb = self.statusBar()
+                if sb is not None:
+                    sb.showMessage(
+                        f"Marker added at Sweep #{stimno}: {label}", 2500
+                    )
+            return marker
         return None
 
     def prompt_add_protocol_marker(self):
-        presets = [
-            "Baseline Start",
-            "2 Hz Tetanus Start",
-            "2 Hz Tetanus End",
-            "Recovery",
-            "Mechanical Stim",
-            "Patient Movement / Artifact",
-        ]
+        presets = list(self._PROTOCOL_MARKER_PRESETS)
         app = QApplication.instance()
         if app is not None and app.platformName() == "offscreen":
             return self.add_quick_protocol_marker("Marker")
@@ -1509,9 +1570,142 @@ class MdiView(QMainWindow):
             return self.add_quick_protocol_marker(text.strip())
         return None
 
+    def _populate_marker_jump_menu(self):
+        menu = getattr(self, "marker_jump_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        markers = (
+            self.state.get_protocol_markers()
+            if self.state is not None and hasattr(self.state, "get_protocol_markers")
+            else []
+        )
+        if not markers:
+            act = menu.addAction("(No markers)")
+            act.setEnabled(False)
+            return
+        for m in markers:
+            stimno = int(m.get("stimno", 0) or 0)
+            label = str(m.get("label", "Marker"))
+            menu.addAction(
+                f"Sweep #{stimno}: {label}",
+                lambda _checked=False, sw=stimno: (
+                    self.state.setStimNo(sw, user_set=True)
+                    if self.state is not None
+                    else None
+                ),
+            )
+
+    def _get_or_open_live_view(self):
+        dock = getattr(self, "_open_ephys_live_dock", None)
+        if dock is not None:
+            try:
+                w = dock.widget()
+                if isinstance(w, OpenEphysLiveView):
+                    return w
+            except RuntimeError:
+                self._open_ephys_live_dock = None
+        if hasattr(self, "dock_manager") and self.dock_manager is not None:
+            for dw in self.dock_manager.dockWidgets():
+                try:
+                    w = dw.widget()
+                    if isinstance(w, OpenEphysLiveView):
+                        return w
+                except RuntimeError:
+                    pass
+        return self.newWindow("OpenEphysLive", pos=QtAds.LeftDockWidgetArea)
+
+    def _on_cockpit_stream_clicked(self):
+        live_view = self._get_or_open_live_view()
+        if live_view is not None and hasattr(live_view, "toggle_stream"):
+            live_view.toggle_stream()
+        self._update_live_cockpit_bar()
+
+    def _on_cockpit_oe_record_clicked(self):
+        live_view = self._get_or_open_live_view()
+        if live_view is None:
+            return
+        if hasattr(live_view, "toggle_oe_recording") and callable(
+            live_view.toggle_oe_recording
+        ):
+            live_view.toggle_oe_recording()
+        else:
+            ctrl = getattr(live_view, "controller", None)
+            if ctrl is not None:
+                if hasattr(ctrl, "set_status_async"):
+                    ctrl.set_status_async("RECORD")
+                elif hasattr(ctrl, "set_status"):
+                    ctrl.set_status("RECORD")
+
+    def _on_live_cockpit_tick(self):
+        state = self.state
+        if state is None or not bool(getattr(state, "is_streaming", False)):
+            timer = getattr(self, "_live_cockpit_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+            self._live_checkpoint_tick_count = 0
+            return
+        self._live_checkpoint_tick_count = (
+            getattr(self, "_live_checkpoint_tick_count", 0) + 1
+        )
+        self._update_live_cockpit_bar()
+        if self._live_checkpoint_tick_count >= 30:
+            self._live_checkpoint_tick_count = 0
+            if hasattr(state, "save_live_checkpoint"):
+                try:
+                    state.save_live_checkpoint()
+                except Exception as exc:
+                    logging.warning(f"Periodic live checkpoint failed: {exc}")
+
+    def _confirm_discard_unsaved_live_session(self, action_label: str = "close") -> bool:
+        state = getattr(self, "state", None)
+        if (
+            state is None
+            or not hasattr(state, "has_unsaved_live_data")
+            or not state.has_unsaved_live_data()
+        ):
+            return True
+        app = QApplication.instance()
+        if (
+            app is not None
+            and app.platformName() == "offscreen"
+            and not getattr(self, "_force_unsaved_prompt_in_tests", False)
+        ):
+            return True
+        reply = QMessageBox.warning(
+            self,
+            "Unsaved Live Session",
+            f"You have unsaved live recording data.\n\n"
+            f"Do you want to save before you {action_label}?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if reply == QMessageBox.Cancel:
+            return False
+        if reply == QMessageBox.Save:
+            return bool(self.save_as(blocking=True))
+        if reply == QMessageBox.Discard:
+            return True
+        return False
+
+    @Slot(str, bool, str)
+    def _on_save_completed(self, fname: str, ok: bool, err: str):
+        name = Path(fname).name if fname else "session"
+        sb = self.statusBar()
+        if ok:
+            if self.state is not None and hasattr(self.state, "mark_session_saved"):
+                self.state.mark_session_saved()
+            if sb is not None:
+                sb.showMessage(f"Saved {name}", 4000)
+        else:
+            logging.error(f"Failed to save session to {fname}: {err}")
+            if sb is not None:
+                sb.showMessage(f"Save failed ({name}): {err}", 6000)
+
     @Slot()
     @Slot(bool)
     @Slot(int)
+    @Slot(dict)
     def _update_live_cockpit_bar(self, *args):
         if not hasattr(self, "lbl_live_status_pill") or not hasattr(self, "btn_follow_live_pill"):
             return
@@ -1530,7 +1724,15 @@ class MdiView(QMainWindow):
             )
         elif not follow_live:
             total_idx = max(0, n_sweeps - 1)
-            self.lbl_live_status_pill.setText(f"⏸ PAUSED (#{stimno} / #{total_idx})")
+            backlog = (
+                int(state.get_sweeps_since_pause())
+                if state is not None and hasattr(state, "get_sweeps_since_pause")
+                else 0
+            )
+            backlog_suffix = f" (+{backlog} new)" if backlog > 0 else ""
+            self.lbl_live_status_pill.setText(
+                f"⏸ PAUSED (#{stimno} / #{total_idx}){backlog_suffix}"
+            )
             self.lbl_live_status_pill.setStyleSheet(
                 "background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; "
                 "border-radius: 10px; padding: 2px 8px; font-weight: bold;"
@@ -1548,6 +1750,89 @@ class MdiView(QMainWindow):
                 "background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; "
                 "border-radius: 10px; padding: 2px 8px; font-weight: bold;"
             )
+
+        if hasattr(self, "btn_cockpit_stream"):
+            if is_streaming:
+                self.btn_cockpit_stream.setText("■ Stop")
+                self.btn_cockpit_stream.setStyleSheet(
+                    "background: #fee2e2; color: #991b1b; border: 1px solid #f87171; "
+                    "border-radius: 6px; padding: 2px 8px; font-weight: bold;"
+                )
+            else:
+                self.btn_cockpit_stream.setText("▶ Live")
+                self.btn_cockpit_stream.setStyleSheet(
+                    "background: #f0fdf4; color: #166534; border: 1px solid #86efac; "
+                    "border-radius: 6px; padding: 2px 8px; font-weight: bold;"
+                )
+
+        if hasattr(self, "lbl_live_telemetry"):
+            telemetry = (
+                getattr(state, "live_telemetry", None) if state is not None else None
+            ) or {}
+            if is_streaming or bool(telemetry):
+                elapsed_s = (
+                    float(state.get_live_elapsed_s())
+                    if state is not None and hasattr(state, "get_live_elapsed_s")
+                    else 0.0
+                )
+                if elapsed_s <= 0.0 and telemetry.get("elapsed_s"):
+                    elapsed_s = float(telemetry.get("elapsed_s") or 0.0)
+                total_sec = max(0, int(elapsed_s))
+                mm, ss = divmod(total_sec, 60)
+                parts = [f"{mm:02d}:{ss:02d}"]
+
+                freq = float(telemetry.get("last_stim_freq_hz", 0.0) or 0.0)
+                if freq > 0.0:
+                    parts.append(f"{freq:.1f} Hz")
+
+                raw_health = str(telemetry.get("stream_health", "") or "")
+                health_map = {
+                    "no_data": "No Data",
+                    "data_no_triggers": "Waiting for Triggers",
+                    "receiving_sweeps": "OK",
+                }
+                if raw_health in health_map:
+                    health_text = health_map[raw_health]
+                elif raw_health:
+                    health_text = raw_health
+                else:
+                    health_text = "OK" if n_sweeps > 0 else "No Data"
+                parts.append(health_text)
+
+                dropped = int(telemetry.get("dropped_sweeps", 0) or 0)
+                if dropped > 0:
+                    parts.append(f"⚠ Drop: {dropped}")
+
+                self.lbl_live_telemetry.setText(" | ".join(parts))
+                if dropped > 0:
+                    self.lbl_live_telemetry.setStyleSheet(
+                        "background: #fef2f2; color: #991b1b; border: 1px solid #fca5a5; "
+                        "border-radius: 8px; padding: 2px 8px; font-size: 11px;"
+                    )
+                elif health_text == "No Data":
+                    self.lbl_live_telemetry.setStyleSheet(
+                        "background: #fefce8; color: #854d0e; border: 1px solid #fde047; "
+                        "border-radius: 8px; padding: 2px 8px; font-size: 11px;"
+                    )
+                else:
+                    self.lbl_live_telemetry.setStyleSheet(
+                        "background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; "
+                        "border-radius: 8px; padding: 2px 8px; font-size: 11px;"
+                    )
+                self.lbl_live_telemetry.setVisible(True)
+            else:
+                self.lbl_live_telemetry.setText("")
+                self.lbl_live_telemetry.setVisible(False)
+
+        timer = getattr(self, "_live_cockpit_timer", None)
+        if timer is not None:
+            if is_streaming:
+                if not timer.isActive():
+                    timer.start()
+            else:
+                if timer.isActive():
+                    timer.stop()
+                self._live_checkpoint_tick_count = 0
 
         self.btn_follow_live_pill.blockSignals(True)
         self.btn_follow_live_pill.setChecked(follow_live)
@@ -1762,6 +2047,8 @@ class MdiView(QMainWindow):
         """
         triggered on file->open
         """
+        if not self._confirm_discard_unsaved_live_session("open a new file"):
+            return
         fname, type = prompt_for_neo_file(type)
         if not fname:
             return
@@ -1770,6 +2057,8 @@ class MdiView(QMainWindow):
     @Slot()
     def open_folder(self):
         """File -> Open Folder... for folder-based formats (Open Ephys, APTrack, MATLAB)."""
+        if not self._confirm_discard_unsaved_live_session("open a new file"):
+            return
         fname, type = prompt_for_neo_folder(self)
         if not fname:
             return
@@ -1781,30 +2070,65 @@ class MdiView(QMainWindow):
         self.state.loadFile(fname, type, blocking=False)
 
     @Slot()
-    def save_as(
-        self,
-    ):  # TODO: move out
+    @Slot(bool)
+    def save_as(self, blocking: bool = False):  # TODO: move out
         """
         triggered on file->save
         """
         fname = QFileDialog.getSaveFileName(self, "Save as", filter="*.h5 *.nwb")[0]
-        # s = neo.Segment()
-        if fname == "":
-            return
+        if not fname:
+            return False
 
         if self.state.segment is None:
             s = neo.Segment()
-
-            s.events.append(self.state.event_signal)
-            s.analogsignals.append(self.state.analog_signal)
+            if self.state.event_signal is not None:
+                s.events.append(self.state.event_signal)
+            if self.state.analog_signal is not None:
+                s.analogsignals.append(self.state.analog_signal)
         else:
             s = self.state.segment
-        save_file(
-            fname,
-            self.state.spike_groups,
-            s,
-            candidates=self.state.export_candidate_store(),
+
+        spike_groups_snap = list(self.state.spike_groups or [])
+        candidates_snap = self.state.export_candidate_store()
+
+        app = QApplication.instance()
+        is_offscreen = app is not None and app.platformName() == "offscreen"
+        if blocking or is_offscreen:
+            save_file(
+                fname,
+                spike_groups_snap,
+                s,
+                candidates=candidates_snap,
+            )
+            if hasattr(self.state, "mark_session_saved"):
+                self.state.mark_session_saved()
+            sb = self.statusBar()
+            if sb is not None:
+                sb.showMessage(f"Saved {Path(fname).name}", 4000)
+            return True
+
+        sb = self.statusBar()
+        if sb is not None:
+            sb.showMessage(f"Saving session to {Path(fname).name}...")
+
+        def _bg_save():
+            try:
+                save_file(
+                    fname,
+                    spike_groups_snap,
+                    s,
+                    candidates=candidates_snap,
+                )
+            except Exception as exc:
+                self._saveCompleted.emit(fname, False, str(exc))
+            else:
+                self._saveCompleted.emit(fname, True, "")
+
+        self._save_thread = threading.Thread(
+            target=_bg_save, name="SpikeSpySaveThread", daemon=True
         )
+        self._save_thread.start()
+        return True
 
 
 save_file = save_state_to_nix
