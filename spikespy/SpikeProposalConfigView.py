@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -23,7 +24,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .candidate_detection import CandidateScanConfig
+from .candidate_detection import (
+    TEMPLATE_SHAPE_LABELS,
+    TEMPLATE_SHAPES,
+    CandidateScanConfig,
+    ProposalDetectorItem,
+)
 from .dsp.detectors import DetectorParamSpec, SpikeDetectorRegistry
 from .ViewerState import ViewerState
 
@@ -31,6 +37,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "Balanced (Default)": {
         "algorithm": "zscore",
         "enabled_algorithms": [],
+        "proposal_items": [],
+        "min_rule_agreement": 1,
+        "harmonize_across_channels": False,
         "detector_params": {},
         "blank_ms": 1.0,
         "min_peak_distance_ms": 0.5,
@@ -55,6 +64,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "Sensitive (Low-SNR C-Fibre)": {
         "algorithm": "zscore",
         "enabled_algorithms": [],
+        "proposal_items": [],
+        "min_rule_agreement": 1,
+        "harmonize_across_channels": False,
         "detector_params": {
             "polarity": "both",
             "z_thresh": 2.25,
@@ -79,6 +91,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "Strict (High-SNR Fast Search)": {
         "algorithm": "zscore",
         "enabled_algorithms": [],
+        "proposal_items": [],
+        "min_rule_agreement": 1,
+        "harmonize_across_channels": False,
         "detector_params": {
             "polarity": "both",
             "z_thresh": 4.5,
@@ -103,6 +118,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "Wavelet Denoised Search": {
         "algorithm": "wavelet",
         "enabled_algorithms": [],
+        "proposal_items": [],
+        "min_rule_agreement": 1,
+        "harmonize_across_channels": False,
         "detector_params": {
             "threshold_sigma": 3.0,
             "wavelet": "sym7",
@@ -121,6 +139,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "Multi-Detector Ensemble (Z-Score + Wavelet)": {
         "algorithm": "zscore",
         "enabled_algorithms": ["zscore", "wavelet"],
+        "proposal_items": [],
+        "min_rule_agreement": 1,
+        "harmonize_across_channels": False,
         "detector_params": {
             "polarity": "both",
             "z_thresh": 3.0,
@@ -135,6 +156,43 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "merge_tolerance_ms": 1.2,
         "min_hits": 3,
         "max_jitter_ms": 2.5,
+        "template_refine": True,
+        "template_corr_threshold": 0.35,
+    },
+    "Peak + Template Harmonized": {
+        "algorithm": "zscore",
+        "enabled_algorithms": [],
+        "proposal_items": [
+            {
+                "algorithm": "peak_crossing",
+                "channels": [],
+                "threshold": 3.0,
+                "threshold_unit": "std",
+                "polarity": "both",
+                "enabled": True,
+                "weight": 1.0,
+            },
+            {
+                "algorithm": "template",
+                "channels": [],
+                "threshold": 0.65,
+                "threshold_unit": "corr",
+                "template_shape": "biphasic_neg_pos",
+                "template_width_ms": 2.0,
+                "enabled": True,
+                "weight": 1.0,
+            },
+        ],
+        "min_rule_agreement": 1,
+        "harmonize_across_channels": False,
+        "detector_params": {},
+        "blank_ms": 1.0,
+        "min_peak_distance_ms": 0.5,
+        "min_peak_snr": 3.0,
+        "tolerance_ms": 1.0,
+        "merge_tolerance_ms": 1.0,
+        "min_hits": 3,
+        "max_jitter_ms": 2.0,
         "template_refine": True,
         "template_corr_threshold": 0.35,
     },
@@ -156,6 +214,7 @@ class SpikeProposalConfigView(QWidget):
         self._state_connections: List[tuple] = []
         self.ensemble_checks: Dict[str, QCheckBox] = {}
         self.extra_param_controls: Dict[str, QWidget] = {}
+        self._proposal_items: List[ProposalDetectorItem] = []
 
         self.setWindowTitle("Spike Proposal Config")
 
@@ -232,6 +291,15 @@ class SpikeProposalConfigView(QWidget):
         )
         self.list_candidates.itemClicked.connect(self._on_candidate_item_clicked)
         cand_layout.addWidget(self.list_candidates)
+
+        self.lbl_candidate_reason = QLabel("", self.grp_candidates_preview)
+        self.lbl_candidate_reason.setWordWrap(True)
+        self.lbl_candidate_reason.setStyleSheet(
+            "color: #334155; background: #fffbeb; border: 1px solid #fde68a; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px;"
+        )
+        self.lbl_candidate_reason.setVisible(False)
+        cand_layout.addWidget(self.lbl_candidate_reason)
 
         self._shortcut_delete_candidate = QShortcut(
             QKeySequence(Qt.Key_Delete), self.list_candidates
@@ -321,6 +389,186 @@ class SpikeProposalConfigView(QWidget):
         ch_layout.addWidget(self.list_scan_channels)
 
         body_layout.addWidget(self.grp_scan_channels)
+
+        # 0b. Detector Items & Harmonization
+        self.grp_proposal_items = QGroupBox(
+            "Detector Items & Harmonization", scroll_content
+        )
+        items_layout = QVBoxLayout(self.grp_proposal_items)
+        items_layout.setContentsMargins(8, 8, 8, 8)
+        items_layout.setSpacing(6)
+
+        items_hint = QLabel(
+            "Configure detector items (e.g. Peak Crossing on Ch X in std/mV, "
+            "or Template Matching on Ch X with shape Z). Proposals are harmonized "
+            "across enabled items with a reason explaining why.",
+            self.grp_proposal_items,
+        )
+        items_hint.setWordWrap(True)
+        items_hint.setStyleSheet("color: #475569; font-size: 11px;")
+        items_layout.addWidget(items_hint)
+
+        items_btn_row = QHBoxLayout()
+        items_btn_row.setSpacing(4)
+        self.btn_add_peak_rule = QPushButton("+ Peak Crossing", self.grp_proposal_items)
+        self.btn_add_peak_rule.setToolTip("Add a peak-crossing detector rule (std or mV)")
+        self.btn_add_peak_rule.clicked.connect(
+            lambda: self.add_proposal_item("peak_crossing")
+        )
+        items_btn_row.addWidget(self.btn_add_peak_rule)
+
+        self.btn_add_template_rule = QPushButton("+ Template Match", self.grp_proposal_items)
+        self.btn_add_template_rule.setToolTip("Add a template-matching detector rule with shape")
+        self.btn_add_template_rule.clicked.connect(
+            lambda: self.add_proposal_item("template")
+        )
+        items_btn_row.addWidget(self.btn_add_template_rule)
+
+        self.btn_add_wavelet_rule = QPushButton("+ Wavelet", self.grp_proposal_items)
+        self.btn_add_wavelet_rule.setToolTip("Add a wavelet-denoised peak detector rule")
+        self.btn_add_wavelet_rule.clicked.connect(
+            lambda: self.add_proposal_item("wavelet")
+        )
+        items_btn_row.addWidget(self.btn_add_wavelet_rule)
+
+        self.btn_duplicate_rule = QPushButton("Duplicate", self.grp_proposal_items)
+        self.btn_duplicate_rule.clicked.connect(self._on_duplicate_rule_clicked)
+        items_btn_row.addWidget(self.btn_duplicate_rule)
+
+        self.btn_remove_rule = QPushButton("Remove", self.grp_proposal_items)
+        self.btn_remove_rule.clicked.connect(self._on_remove_rule_clicked)
+        items_btn_row.addWidget(self.btn_remove_rule)
+        items_btn_row.addStretch(1)
+        items_layout.addLayout(items_btn_row)
+
+        self.list_proposal_items = QListWidget(self.grp_proposal_items)
+        self.list_proposal_items.setMinimumHeight(70)
+        self.list_proposal_items.setMaximumHeight(130)
+        self.list_proposal_items.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Preferred
+        )
+        self.list_proposal_items.currentRowChanged.connect(
+            self._on_proposal_item_selected
+        )
+        self.list_proposal_items.itemChanged.connect(
+            self._on_proposal_item_check_changed
+        )
+        items_layout.addWidget(self.list_proposal_items)
+
+        # Inline Rule Editor
+        self.rule_editor_widget = QGroupBox("Selected Item Settings", self.grp_proposal_items)
+        rule_form = QFormLayout(self.rule_editor_widget)
+        rule_form.setContentsMargins(6, 6, 6, 6)
+        rule_form.setSpacing(4)
+
+        self.edit_rule_name = QLineEdit(self.rule_editor_widget)
+        self.edit_rule_name.setPlaceholderText("Auto-generated from settings")
+        self.edit_rule_name.textEdited.connect(self._on_rule_editor_changed)
+        rule_form.addRow("Label:", self.edit_rule_name)
+
+        self.combo_rule_algo = QComboBox(self.rule_editor_widget)
+        self._populate_rule_algo_combo()
+        self.combo_rule_algo.currentIndexChanged.connect(self._on_rule_algo_changed)
+        rule_form.addRow("Algorithm:", self.combo_rule_algo)
+
+        self.combo_rule_channel = QComboBox(self.rule_editor_widget)
+        self.combo_rule_channel.currentIndexChanged.connect(self._on_rule_editor_changed)
+        rule_form.addRow("Channel:", self.combo_rule_channel)
+
+        thresh_row = QHBoxLayout()
+        thresh_row.setContentsMargins(0, 0, 0, 0)
+        thresh_row.setSpacing(4)
+        self.spin_rule_threshold = QDoubleSpinBox(self.rule_editor_widget)
+        self.spin_rule_threshold.setRange(0.0001, 10000.0)
+        self.spin_rule_threshold.setDecimals(3)
+        self.spin_rule_threshold.setSingleStep(0.1)
+        self.spin_rule_threshold.valueChanged.connect(self._on_rule_editor_changed)
+        thresh_row.addWidget(self.spin_rule_threshold, 1)
+
+        self.combo_rule_unit = QComboBox(self.rule_editor_widget)
+        self.combo_rule_unit.currentIndexChanged.connect(self._on_rule_unit_changed)
+        thresh_row.addWidget(self.combo_rule_unit)
+        rule_form.addRow("Threshold:", thresh_row)
+
+        self.combo_rule_polarity = QComboBox(self.rule_editor_widget)
+        for pol in ("both", "positive", "negative", "auto"):
+            self.combo_rule_polarity.addItem(pol, pol)
+        self.combo_rule_polarity.currentIndexChanged.connect(self._on_rule_editor_changed)
+        self.lbl_rule_polarity = QLabel("Polarity:", self.rule_editor_widget)
+        rule_form.addRow(self.lbl_rule_polarity, self.combo_rule_polarity)
+
+        self.chk_rule_use_mad = QCheckBox(
+            "Use Robust MAD Sigma", self.rule_editor_widget
+        )
+        self.chk_rule_use_mad.setChecked(True)
+        self.chk_rule_use_mad.toggled.connect(self._on_rule_editor_changed)
+        rule_form.addRow(self.chk_rule_use_mad)
+
+        self.combo_rule_shape = QComboBox(self.rule_editor_widget)
+        self.combo_rule_shape.currentIndexChanged.connect(self._on_rule_editor_changed)
+        self.lbl_rule_shape = QLabel("Template Shape:", self.rule_editor_widget)
+        rule_form.addRow(self.lbl_rule_shape, self.combo_rule_shape)
+
+        self.spin_rule_width_ms = self._make_double_spin(
+            self.rule_editor_widget, 0.2, 20.0, 2, 0.2, " ms"
+        )
+        self.spin_rule_width_ms.setValue(2.0)
+        self.spin_rule_width_ms.valueChanged.connect(self._on_rule_editor_changed)
+        self.lbl_rule_width_ms = QLabel("Template Width:", self.rule_editor_widget)
+        rule_form.addRow(self.lbl_rule_width_ms, self.spin_rule_width_ms)
+
+        self.combo_rule_wavelet = QComboBox(self.rule_editor_widget)
+        for wav in ("sym7", "db4", "haar"):
+            self.combo_rule_wavelet.addItem(wav, wav)
+        self.combo_rule_wavelet.currentIndexChanged.connect(self._on_rule_editor_changed)
+        self.lbl_rule_wavelet = QLabel("Wavelet Basis:", self.rule_editor_widget)
+        rule_form.addRow(self.lbl_rule_wavelet, self.combo_rule_wavelet)
+
+        self.spin_rule_level = self._make_int_spin(
+            self.rule_editor_widget, 1, 10, 1, ""
+        )
+        self.spin_rule_level.setValue(5)
+        self.spin_rule_level.valueChanged.connect(self._on_rule_editor_changed)
+        self.lbl_rule_level = QLabel("Wavelet Level:", self.rule_editor_widget)
+        rule_form.addRow(self.lbl_rule_level, self.spin_rule_level)
+
+        self.spin_rule_weight = self._make_double_spin(
+            self.rule_editor_widget, 0.1, 5.0, 2, 0.1, ""
+        )
+        self.spin_rule_weight.setValue(1.0)
+        self.spin_rule_weight.valueChanged.connect(self._on_rule_editor_changed)
+        rule_form.addRow("Rule Weight:", self.spin_rule_weight)
+
+        self.rule_editor_widget.setVisible(False)
+        items_layout.addWidget(self.rule_editor_widget)
+
+        harm_form = QFormLayout()
+        harm_form.setContentsMargins(0, 0, 0, 0)
+        harm_form.setSpacing(4)
+        self.spin_min_rule_agreement = self._make_int_spin(
+            self.grp_proposal_items, 1, 20, 1, ""
+        )
+        self.spin_min_rule_agreement.setValue(1)
+        self.spin_min_rule_agreement.setToolTip(
+            "Minimum number of distinct rules that must agree on a proposal "
+            "(1 = union / any rule; 2+ = consensus)."
+        )
+        self.spin_min_rule_agreement.valueChanged.connect(
+            self._on_config_control_changed
+        )
+        harm_form.addRow("Min Rules Agreeing:", self.spin_min_rule_agreement)
+
+        self.chk_harmonize_across_channels = QCheckBox(
+            "Harmonize Across Channels (merge simultaneous multi-channel hits)",
+            self.grp_proposal_items,
+        )
+        self.chk_harmonize_across_channels.toggled.connect(
+            self._on_config_control_changed
+        )
+        harm_form.addRow(self.chk_harmonize_across_channels)
+        items_layout.addLayout(harm_form)
+
+        body_layout.addWidget(self.grp_proposal_items)
 
         # 1. Spike Proposal Algorithm & Detector Parameters
         self.grp_algorithm = QGroupBox(
@@ -572,6 +820,17 @@ class SpikeProposalConfigView(QWidget):
             for plugin in SpikeDetectorRegistry.list_detectors():
                 self.combo_algorithm.addItem(plugin.display_name, plugin.name)
 
+    def _populate_rule_algo_combo(self) -> None:
+        with QSignalBlocker(self.combo_rule_algo):
+            self.combo_rule_algo.clear()
+            self.combo_rule_algo.addItem("Peak Crossing (std / mV)", "peak_crossing")
+            self.combo_rule_algo.addItem("Template Matching (Shape)", "template")
+            self.combo_rule_algo.addItem("Wavelet Denoised Peak", "wavelet")
+            builtin = {"basic", "zscore", "template", "wavelet"}
+            for plugin in SpikeDetectorRegistry.list_detectors():
+                if plugin.name not in builtin:
+                    self.combo_rule_algo.addItem(plugin.display_name, plugin.name)
+
     def _selected_algorithm(self) -> str:
         if self.combo_algorithm.count() > 0:
             val = self.combo_algorithm.currentData()
@@ -609,6 +868,7 @@ class SpikeProposalConfigView(QWidget):
                 ("onStreamStateChanged", self._on_stream_state_changed),
                 ("onLoadNewFile", self._on_channels_changed),
                 ("onChannelChange", self._on_channels_changed),
+                ("onUnitListChanged", self._on_units_changed),
             ]
             for sig_name, slot in mappings:
                 sig = getattr(self.state, sig_name, None)
@@ -814,7 +1074,22 @@ class SpikeProposalConfigView(QWidget):
             with QSignalBlocker(self.spin_max_scan_sweeps):
                 self.spin_max_scan_sweeps.setValue(int(cfg.max_scan_sweeps))
 
+            with QSignalBlocker(self.spin_min_rule_agreement):
+                self.spin_min_rule_agreement.setValue(
+                    max(1, int(getattr(cfg, "min_rule_agreement", 1) or 1))
+                )
+            with QSignalBlocker(self.chk_harmonize_across_channels):
+                self.chk_harmonize_across_channels.setChecked(
+                    bool(getattr(cfg, "harmonize_across_channels", False))
+                )
+            self._proposal_items = [
+                ProposalDetectorItem.from_dict(it)
+                for it in (getattr(cfg, "proposal_items", None) or [])
+            ]
+
             self._refresh_scan_channels_list()
+            self._refresh_rule_channel_and_shape_combos()
+            self._refresh_proposal_items_list()
             self._refresh_candidates_list()
             self._update_status_label()
         finally:
@@ -903,12 +1178,377 @@ class SpikeProposalConfigView(QWidget):
 
         self._update_scan_channels_summary()
 
+    # ------------------------------------------------------------------
+    # Proposal Detector Items & Rule Editor
+    # ------------------------------------------------------------------
+    def _refresh_rule_channel_and_shape_combos(self) -> None:
+        avail: List[str] = []
+        unit_names: List[str] = []
+        if self.state is not None:
+            if hasattr(self.state, "get_available_channels"):
+                try:
+                    avail = [
+                        str(c).strip()
+                        for c in (self.state.get_available_channels() or [])
+                        if str(c).strip()
+                    ]
+                except Exception:
+                    avail = []
+            for sg in getattr(self.state, "spike_groups", None) or []:
+                ev = getattr(sg, "event", None)
+                uname = str(getattr(ev, "name", "") or "").strip()
+                if uname and uname not in unit_names:
+                    # Only include units that have at least one spike
+                    idx_arr = getattr(sg, "idx_arr", None) or []
+                    if any(x is not None for x in idx_arr):
+                        unit_names.append(uname)
+
+        prev_ch = self.combo_rule_channel.currentData()
+        with QSignalBlocker(self.combo_rule_channel):
+            self.combo_rule_channel.clear()
+            self.combo_rule_channel.addItem("All Scanned Channels", "")
+            for ch in avail:
+                self.combo_rule_channel.addItem(ch, ch)
+            if prev_ch:
+                idx = self.combo_rule_channel.findData(prev_ch)
+                if idx >= 0:
+                    self.combo_rule_channel.setCurrentIndex(idx)
+
+        prev_shape = self.combo_rule_shape.currentData()
+        with QSignalBlocker(self.combo_rule_shape):
+            self.combo_rule_shape.clear()
+            for key in TEMPLATE_SHAPES:
+                label = TEMPLATE_SHAPE_LABELS.get(key, key).strip()
+                self.combo_rule_shape.addItem(label, key)
+            for uname in unit_names:
+                self.combo_rule_shape.addItem(f"Unit: {uname}", f"unit:{uname}")
+            if prev_shape:
+                idx = self.combo_rule_shape.findData(prev_shape)
+                if idx >= 0:
+                    self.combo_rule_shape.setCurrentIndex(idx)
+
+    def _populate_rule_unit_combo(self, algo: str, current_unit: str = "") -> None:
+        algo_l = str(algo or "peak_crossing").strip().lower()
+        with QSignalBlocker(self.combo_rule_unit):
+            self.combo_rule_unit.clear()
+            if algo_l == "template":
+                self.combo_rule_unit.addItem("corr", "corr")
+            elif algo_l in ("peak_crossing", "zscore", "basic"):
+                self.combo_rule_unit.addItem("std", "std")
+                self.combo_rule_unit.addItem("mV", "mV")
+                self.combo_rule_unit.addItem("uV", "uV")
+            else:
+                self.combo_rule_unit.addItem("std", "std")
+            if current_unit:
+                idx = self.combo_rule_unit.findData(current_unit)
+                if idx >= 0:
+                    self.combo_rule_unit.setCurrentIndex(idx)
+
+    def _update_rule_editor_visibility(self, algo: str, unit: str) -> None:
+        algo_l = str(algo or "peak_crossing").strip().lower()
+        unit_l = str(unit or "std").strip().lower()
+        is_peak = algo_l in ("peak_crossing", "zscore", "basic")
+        is_tpl = algo_l == "template"
+        is_wav = algo_l == "wavelet"
+
+        self.lbl_rule_polarity.setVisible(is_peak)
+        self.combo_rule_polarity.setVisible(is_peak)
+        self.chk_rule_use_mad.setVisible(is_peak and unit_l == "std")
+
+        self.lbl_rule_shape.setVisible(is_tpl)
+        self.combo_rule_shape.setVisible(is_tpl)
+        self.lbl_rule_width_ms.setVisible(is_tpl)
+        self.spin_rule_width_ms.setVisible(is_tpl)
+
+        self.lbl_rule_wavelet.setVisible(is_wav)
+        self.combo_rule_wavelet.setVisible(is_wav)
+        self.lbl_rule_level.setVisible(is_wav)
+        self.spin_rule_level.setVisible(is_wav)
+
+        with QSignalBlocker(self.spin_rule_threshold):
+            if is_tpl:
+                self.spin_rule_threshold.setRange(0.05, 1.0)
+                self.spin_rule_threshold.setDecimals(2)
+                self.spin_rule_threshold.setSingleStep(0.05)
+            elif is_peak and unit_l in ("mv", "uv"):
+                self.spin_rule_threshold.setRange(0.0001, 100000.0)
+                self.spin_rule_threshold.setDecimals(4 if unit_l == "mv" else 2)
+                self.spin_rule_threshold.setSingleStep(0.05 if unit_l == "mv" else 10.0)
+            else:
+                self.spin_rule_threshold.setRange(0.5, 50.0)
+                self.spin_rule_threshold.setDecimals(2)
+                self.spin_rule_threshold.setSingleStep(0.25)
+
+    def _refresh_proposal_items_list(
+        self, selected_row: Optional[int] = None
+    ) -> None:
+        if selected_row is None:
+            selected_row = self.list_proposal_items.currentRow()
+        with QSignalBlocker(self.list_proposal_items):
+            self.list_proposal_items.clear()
+            for idx, rule in enumerate(self._proposal_items):
+                item = QListWidgetItem(rule.display_label())
+                item.setData(Qt.UserRole, idx)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if rule.enabled else Qt.Unchecked)
+                self.list_proposal_items.addItem(item)
+            if self._proposal_items:
+                if selected_row is None or selected_row < 0:
+                    selected_row = 0
+                selected_row = min(selected_row, len(self._proposal_items) - 1)
+                self.list_proposal_items.setCurrentRow(selected_row)
+            else:
+                selected_row = -1
+
+        has_sel = 0 <= selected_row < len(self._proposal_items)
+        self.btn_duplicate_rule.setEnabled(has_sel)
+        self.btn_remove_rule.setEnabled(has_sel)
+        self._load_rule_into_editor(selected_row if has_sel else -1)
+
+    def _load_rule_into_editor(self, row: int) -> None:
+        if not (0 <= row < len(self._proposal_items)):
+            self.rule_editor_widget.setVisible(False)
+            return
+        rule = self._proposal_items[row]
+        self.rule_editor_widget.setVisible(True)
+        algo_key = (
+            "peak_crossing"
+            if rule.algorithm in ("peak_crossing", "zscore", "basic")
+            else rule.algorithm
+        )
+        with (
+            QSignalBlocker(self.edit_rule_name),
+            QSignalBlocker(self.combo_rule_algo),
+            QSignalBlocker(self.combo_rule_channel),
+            QSignalBlocker(self.spin_rule_threshold),
+            QSignalBlocker(self.combo_rule_unit),
+            QSignalBlocker(self.combo_rule_polarity),
+            QSignalBlocker(self.chk_rule_use_mad),
+            QSignalBlocker(self.combo_rule_shape),
+            QSignalBlocker(self.spin_rule_width_ms),
+            QSignalBlocker(self.combo_rule_wavelet),
+            QSignalBlocker(self.spin_rule_level),
+            QSignalBlocker(self.spin_rule_weight),
+        ):
+            self.edit_rule_name.setText(rule.name)
+            aidx = self.combo_rule_algo.findData(algo_key)
+            if aidx < 0:
+                self._populate_rule_algo_combo()
+                aidx = self.combo_rule_algo.findData(algo_key)
+            if aidx >= 0:
+                self.combo_rule_algo.setCurrentIndex(aidx)
+
+            ch_val = rule.channels[0] if rule.channels else ""
+            if ch_val and self.combo_rule_channel.findData(ch_val) < 0:
+                self.combo_rule_channel.addItem(ch_val, ch_val)
+            cidx = self.combo_rule_channel.findData(ch_val)
+            self.combo_rule_channel.setCurrentIndex(max(0, cidx))
+
+            self._populate_rule_unit_combo(algo_key, rule.threshold_unit)
+            self._update_rule_editor_visibility(algo_key, rule.threshold_unit)
+            self.spin_rule_threshold.setValue(float(rule.threshold))
+
+            pidx = self.combo_rule_polarity.findData(rule.polarity)
+            if pidx >= 0:
+                self.combo_rule_polarity.setCurrentIndex(pidx)
+            self.chk_rule_use_mad.setChecked(bool(rule.params.get("use_mad", True)))
+
+            if rule.template_shape and self.combo_rule_shape.findData(rule.template_shape) < 0:
+                self.combo_rule_shape.addItem(rule.template_shape, rule.template_shape)
+            sidx = self.combo_rule_shape.findData(rule.template_shape)
+            if sidx >= 0:
+                self.combo_rule_shape.setCurrentIndex(sidx)
+            self.spin_rule_width_ms.setValue(float(rule.template_width_ms))
+
+            wav = str(rule.params.get("wavelet", "sym7"))
+            widx = self.combo_rule_wavelet.findData(wav)
+            if widx >= 0:
+                self.combo_rule_wavelet.setCurrentIndex(widx)
+            self.spin_rule_level.setValue(int(rule.params.get("level", 5)))
+            self.spin_rule_weight.setValue(float(rule.weight))
+
+    def add_proposal_item(
+        self, algorithm: str = "peak_crossing", **kwargs: Any
+    ) -> ProposalDetectorItem:
+        """Add a new ProposalDetectorItem to the list and push to state."""
+        algo_l = str(algorithm or "peak_crossing").strip().lower()
+        defaults: Dict[str, Any] = {"algorithm": algo_l, "enabled": True}
+        if algo_l == "template":
+            defaults.update(
+                {
+                    "threshold": 0.65,
+                    "threshold_unit": "corr",
+                    "template_shape": "biphasic_neg_pos",
+                    "template_width_ms": 2.0,
+                }
+            )
+        elif algo_l == "wavelet":
+            defaults.update(
+                {
+                    "threshold": float(self.spin_min_peak_snr.value()),
+                    "threshold_unit": "std",
+                    "params": {"wavelet": "sym7", "level": 5},
+                }
+            )
+        else:
+            defaults.update(
+                {
+                    "threshold": float(self.spin_min_peak_snr.value()),
+                    "threshold_unit": "std",
+                    "polarity": "both",
+                }
+            )
+        defaults.update(kwargs)
+        item = ProposalDetectorItem.from_dict(defaults)
+        self._proposal_items.append(item)
+        self._refresh_proposal_items_list(selected_row=len(self._proposal_items) - 1)
+        self._push_config_to_state()
+        return item
+
+    @Slot()
+    def _on_duplicate_rule_clicked(self) -> None:
+        row = self.list_proposal_items.currentRow()
+        if not (0 <= row < len(self._proposal_items)):
+            return
+        cloned = ProposalDetectorItem.from_dict(self._proposal_items[row].to_dict())
+        self._proposal_items.insert(row + 1, cloned)
+        self._refresh_proposal_items_list(selected_row=row + 1)
+        self._push_config_to_state()
+
+    @Slot()
+    def _on_remove_rule_clicked(self) -> None:
+        row = self.list_proposal_items.currentRow()
+        if not (0 <= row < len(self._proposal_items)):
+            return
+        self._proposal_items.pop(row)
+        next_row = min(row, len(self._proposal_items) - 1) if self._proposal_items else -1
+        self._refresh_proposal_items_list(selected_row=next_row)
+        self._push_config_to_state()
+
+    @Slot(int)
+    def _on_proposal_item_selected(self, row: int) -> None:
+        if self._syncing:
+            return
+        has_sel = 0 <= row < len(self._proposal_items)
+        self.btn_duplicate_rule.setEnabled(has_sel)
+        self.btn_remove_rule.setEnabled(has_sel)
+        self._load_rule_into_editor(row if has_sel else -1)
+
+    @Slot(QListWidgetItem)
+    def _on_proposal_item_check_changed(
+        self, list_item: Optional[QListWidgetItem] = None
+    ) -> None:
+        if self._syncing or list_item is None:
+            return
+        row = self.list_proposal_items.row(list_item)
+        if 0 <= row < len(self._proposal_items):
+            self._proposal_items[row].enabled = list_item.checkState() == Qt.Checked
+            self._push_config_to_state()
+
+    @Slot(int)
+    def _on_rule_algo_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        row = self.list_proposal_items.currentRow()
+        if not (0 <= row < len(self._proposal_items)):
+            return
+        algo = str(self.combo_rule_algo.currentData() or "peak_crossing")
+        rule = self._proposal_items[row]
+        rule.algorithm = algo
+        if algo == "template":
+            rule.threshold_unit = "corr"
+            if rule.threshold > 1.0 or rule.threshold < 0.05:
+                rule.threshold = 0.65
+        elif algo == "wavelet":
+            rule.threshold_unit = "std"
+            if rule.threshold < 0.5:
+                rule.threshold = 3.0
+        else:
+            if rule.threshold_unit not in ("std", "mV", "uV"):
+                rule.threshold_unit = "std"
+            if rule.threshold_unit == "std" and rule.threshold < 0.5:
+                rule.threshold = 3.0
+        self._load_rule_into_editor(row)
+        self._update_proposal_list_row_text(row)
+        self._push_config_to_state()
+
+    @Slot(int)
+    def _on_rule_unit_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        row = self.list_proposal_items.currentRow()
+        if not (0 <= row < len(self._proposal_items)):
+            return
+        rule = self._proposal_items[row]
+        unit = str(self.combo_rule_unit.currentData() or "std")
+        rule.threshold_unit = unit
+        if unit == "mV" and rule.threshold > 10.0:
+            rule.threshold = 0.2
+        elif unit == "std" and rule.threshold < 0.5:
+            rule.threshold = 3.0
+        self._update_rule_editor_visibility(rule.algorithm, unit)
+        with QSignalBlocker(self.spin_rule_threshold):
+            self.spin_rule_threshold.setValue(float(rule.threshold))
+        self._update_proposal_list_row_text(row)
+        self._push_config_to_state()
+
+    def _on_rule_editor_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        row = self.list_proposal_items.currentRow()
+        if not (0 <= row < len(self._proposal_items)):
+            return
+        rule = self._proposal_items[row]
+        rule.name = str(self.edit_rule_name.text() or "").strip()
+        rule.algorithm = str(self.combo_rule_algo.currentData() or "peak_crossing")
+        ch = str(self.combo_rule_channel.currentData() or "").strip()
+        rule.channels = [ch] if ch else []
+        rule.threshold = float(self.spin_rule_threshold.value())
+        rule.threshold_unit = str(self.combo_rule_unit.currentData() or "std")
+        rule.polarity = str(self.combo_rule_polarity.currentData() or "both")
+        rule.template_shape = str(
+            self.combo_rule_shape.currentData() or "biphasic_neg_pos"
+        )
+        rule.template_width_ms = float(self.spin_rule_width_ms.value())
+        rule.weight = float(self.spin_rule_weight.value())
+        if rule.algorithm in ("peak_crossing", "zscore", "basic"):
+            rule.params["use_mad"] = bool(self.chk_rule_use_mad.isChecked())
+        elif rule.algorithm == "wavelet":
+            rule.params["wavelet"] = str(self.combo_rule_wavelet.currentData() or "sym7")
+            rule.params["level"] = int(self.spin_rule_level.value())
+        self._update_proposal_list_row_text(row)
+        self._push_config_to_state()
+
+    def _update_proposal_list_row_text(self, row: int) -> None:
+        if not (0 <= row < len(self._proposal_items)):
+            return
+        list_item = self.list_proposal_items.item(row)
+        if list_item is not None:
+            with QSignalBlocker(self.list_proposal_items):
+                list_item.setText(self._proposal_items[row].display_label())
+
+    def _update_candidate_reason_label(self) -> None:
+        if self.state is None:
+            self.lbl_candidate_reason.setText("")
+            self.lbl_candidate_reason.setVisible(False)
+            return
+        cid = self._selected_candidate_id()
+        cand = self.state.candidate_units.get(int(cid)) if cid is not None else None
+        reason = str(getattr(cand, "proposal_reason", "") or "").strip() if cand is not None else ""
+        if reason:
+            self.lbl_candidate_reason.setText(f"<b>Why proposed:</b> {reason}")
+            self.lbl_candidate_reason.setVisible(True)
+        else:
+            self.lbl_candidate_reason.setText("")
+            self.lbl_candidate_reason.setVisible(False)
+
     def _refresh_candidates_list(self) -> None:
         if self.state is None:
             with QSignalBlocker(self.list_candidates):
                 self.list_candidates.clear()
             self.btn_accept_candidate.setEnabled(False)
             self.btn_discard_candidate.setEnabled(False)
+            self._update_candidate_reason_label()
             return
 
         sr = 30000.0
@@ -929,13 +1569,18 @@ class SpikeProposalConfigView(QWidget):
                 ev = getattr(cand, "evidence", None)
                 snr = float(getattr(ev, "median_snr", 0.0) or 0.0)
                 jitter = float(getattr(ev, "jitter_ms", 0.0) or 0.0)
+                matched = getattr(cand, "matched_rules", None) or []
+                rules_badge = f" [{len(matched)} rules]" if len(matched) > 1 else ""
                 text = (
                     f"{cand.name} | {cand.channel} | {lat_ms:.2f} ms | "
                     f"score={float(cand.score):.2f} | hits={int(cand.hit_count)} | "
-                    f"SNR={snr:.1f} | jitter={jitter:.2f} ms | {cand.algorithm}"
+                    f"SNR={snr:.1f} | jitter={jitter:.2f} ms | {cand.algorithm}{rules_badge}"
                 )
                 item = QListWidgetItem(text)
                 item.setData(Qt.UserRole, cid)
+                reason = str(getattr(cand, "proposal_reason", "") or "").strip()
+                if reason:
+                    item.setToolTip(f"Why proposed: {reason}")
                 self.list_candidates.addItem(item)
                 if active_id is not None and cid == int(active_id):
                     selected_row = idx
@@ -945,6 +1590,7 @@ class SpikeProposalConfigView(QWidget):
         has_sel = self._selected_candidate_id() is not None
         self.btn_accept_candidate.setEnabled(has_sel)
         self.btn_discard_candidate.setEnabled(has_sel)
+        self._update_candidate_reason_label()
 
     def _update_status_label(self) -> None:
         if self._scanning:
@@ -978,6 +1624,11 @@ class SpikeProposalConfigView(QWidget):
             "algorithm": self._selected_algorithm(),
             "enabled_algorithms": enabled,
             "scan_channels": self._selected_scan_channels(),
+            "proposal_items": [item.to_dict() for item in self._proposal_items],
+            "min_rule_agreement": int(self.spin_min_rule_agreement.value()),
+            "harmonize_across_channels": bool(
+                self.chk_harmonize_across_channels.isChecked()
+            ),
             "detector_params": existing_params,
             "template_refine": bool(self.chk_template_refine.isChecked()),
             "template_corr_threshold": float(self.spin_template_corr.value()),
@@ -1189,6 +1840,12 @@ class SpikeProposalConfigView(QWidget):
     def _on_channels_changed(self, *args) -> None:
         if not self._syncing:
             self._refresh_scan_channels_list()
+            self._refresh_rule_channel_and_shape_combos()
+
+    @Slot()
+    def _on_units_changed(self, *args) -> None:
+        if not self._syncing:
+            self._refresh_rule_channel_and_shape_combos()
 
     def _selected_candidate_id(self) -> Optional[int]:
         item = self.list_candidates.currentItem()
@@ -1208,6 +1865,7 @@ class SpikeProposalConfigView(QWidget):
         has_sel = cid is not None
         self.btn_accept_candidate.setEnabled(has_sel)
         self.btn_discard_candidate.setEnabled(has_sel)
+        self._update_candidate_reason_label()
 
     @Slot()
     def _on_candidate_item_selected(self, current: Optional[QListWidgetItem], _prev=None) -> None:
@@ -1267,6 +1925,7 @@ class SpikeProposalConfigView(QWidget):
         has_sel = self._selected_candidate_id() is not None
         self.btn_accept_candidate.setEnabled(has_sel)
         self.btn_discard_candidate.setEnabled(has_sel)
+        self._update_candidate_reason_label()
 
     @Slot(bool)
     def _on_scan_state_changed(self, scanning: bool) -> None:
@@ -1283,6 +1942,7 @@ class SpikeProposalConfigView(QWidget):
                 else False
             )
         self._refresh_scan_channels_list()
+        self._refresh_rule_channel_and_shape_combos()
 
     # ------------------------------------------------------------------
     # Perspective Settings Persistence

@@ -175,7 +175,10 @@ class ActiveUnitInfoView(QWidget):
 
         # Quick Candidate Triage Bar (visible only when previewing an active candidate)
         self.candidate_actions_widget = QWidget(self)
-        cand_act_layout = QHBoxLayout(self.candidate_actions_widget)
+        cand_act_outer = QVBoxLayout(self.candidate_actions_widget)
+        cand_act_outer.setContentsMargins(0, 0, 0, 0)
+        cand_act_outer.setSpacing(4)
+        cand_act_layout = QHBoxLayout()
         cand_act_layout.setContentsMargins(0, 0, 0, 0)
         cand_act_layout.setSpacing(6)
         self.btn_accept_candidate = QPushButton("✓ Accept Candidate", self.candidate_actions_widget)
@@ -186,6 +189,15 @@ class ActiveUnitInfoView(QWidget):
         self.btn_discard_candidate.clicked.connect(self._on_discard_candidate_clicked)
         cand_act_layout.addWidget(self.btn_accept_candidate, 1)
         cand_act_layout.addWidget(self.btn_discard_candidate, 1)
+        cand_act_outer.addLayout(cand_act_layout)
+        self.lbl_candidate_reason = QLabel("", self.candidate_actions_widget)
+        self.lbl_candidate_reason.setWordWrap(True)
+        self.lbl_candidate_reason.setStyleSheet(
+            "color: #334155; background: #fffbeb; border: 1px solid #fde68a; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px;"
+        )
+        self.lbl_candidate_reason.setVisible(False)
+        cand_act_outer.addWidget(self.lbl_candidate_reason)
         self.candidate_actions_widget.setVisible(False)
         main_layout.addWidget(self.candidate_actions_widget)
 
@@ -912,6 +924,13 @@ class ActiveUnitInfoView(QWidget):
             f"N={int(cand.hit_count)}  |  Score: {float(cand.score):.2f}  |  "
             f"Lat: {lat_ms:.1f} ms  |  Jitter: {jitter_ms:.2f} ms  |  SNR: {snr:.1f}"
         )
+        reason = str(getattr(cand, "proposal_reason", "") or "").strip()
+        if reason:
+            self.lbl_candidate_reason.setText(f"<b>Reason:</b> {reason}")
+            self.lbl_candidate_reason.setVisible(True)
+        else:
+            self.lbl_candidate_reason.setText("")
+            self.lbl_candidate_reason.setVisible(False)
 
         # Allow editing identity (name/notes) while disabling unit-only tracking actions
         self.grp_identity.setEnabled(True)

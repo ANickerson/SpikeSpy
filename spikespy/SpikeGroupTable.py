@@ -1147,13 +1147,17 @@ class SpikeGroupTableModel(QAbstractTableModel):
 
     def _candidate_summary(self, candidate) -> str:
         evidence = candidate.evidence
-        return (
+        reason = str(getattr(candidate, "proposal_reason", "") or "").strip()
+        metrics = (
             f"hits {int(getattr(evidence, 'hit_count', 0))}, "
             f"jitter {float(getattr(evidence, 'jitter_ms', 0.0)):.2f} ms, "
             f"SNR {float(getattr(evidence, 'median_snr', 0.0)):.1f}, "
             f"corr {float(getattr(evidence, 'waveform_score', 0.0)):.2f}, "
             f"support {float(getattr(evidence, 'footprint_score', 0.0)):.0%}"
         )
+        if reason:
+            return f"{reason} | {metrics}"
+        return metrics
 
     def _candidate_data(self, candidate_id: int, column: int, role):
         candidate = self._candidate_by_id(candidate_id)
@@ -1174,9 +1178,12 @@ class SpikeGroupTableModel(QAbstractTableModel):
             return font
         if role == Qt.ToolTipRole:
             evidence = candidate.evidence
+            reason = str(getattr(candidate, "proposal_reason", "") or "").strip()
+            reason_line = f"reason: {reason}\n" if reason else ""
             return (
                 f"{candidate.name}: candidate ({candidate.status})\n"
                 f"channel: {candidate.channel}  neighbors: {', '.join(candidate.neighbor_channels or [])}\n"
+                f"{reason_line}"
                 f"score: {candidate.score:.3f}  algorithm: {candidate.algorithm}"
                 f"{' + template' if candidate.template_refined else ''}\n"
                 f"hits: {int(getattr(evidence, 'hit_count', 0))} "

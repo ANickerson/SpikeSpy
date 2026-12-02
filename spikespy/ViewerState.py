@@ -75,6 +75,7 @@ from .candidate_detection import (
     CandidateEvidence,
     CandidateProposal,
     CandidateScanConfig,
+    ProposalDetectorItem,
 )
 from .live_orchestrator import BatchingMode, LiveSweepItem
 from .tracking_worker import LiveTrackingManager
@@ -673,6 +674,8 @@ class CandidateUnit:
     tracking_max_skips: int = 3
     threshold_signal: float = 0.0
     signal_units: str = ""
+    proposal_reason: str = ""
+    matched_rules: List[Dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self):
         if not self.name:
@@ -3496,6 +3499,8 @@ class ViewerState(QObject):
             last_seen_stim=int(proposal.last_seen_stim),
             threshold_signal=float(proposal.threshold_signal),
             signal_units=str(proposal.signal_units),
+            proposal_reason=str(getattr(proposal, "reason", "") or ""),
+            matched_rules=[dict(r) for r in (getattr(proposal, "matched_rules", None) or [])],
         )
         candidate.tracking_window_ms = self._candidate_tracking_window_ms(candidate)
         candidate.tracking_threshold_mv = self._candidate_threshold_mv(candidate)
@@ -3592,6 +3597,10 @@ class ViewerState(QObject):
         )
         candidate.threshold_signal = float(proposal.threshold_signal)
         candidate.signal_units = str(proposal.signal_units)
+        candidate.proposal_reason = str(getattr(proposal, "reason", "") or "")
+        candidate.matched_rules = [
+            dict(r) for r in (getattr(proposal, "matched_rules", None) or [])
+        ]
         candidate.tracking_window_ms = self._candidate_tracking_window_ms(candidate)
         candidate.tracking_threshold_mv = self._candidate_threshold_mv(candidate)
 
@@ -3692,6 +3701,52 @@ class ViewerState(QObject):
             self._candidate_rescan_discarded = False
         self.onCandidatesChanged.emit()
 
+    def _extract_unit_template_waveform(
+        self, unit_name: str, width_ms: float = 2.0
+    ) -> Optional[List[float]]:
+        """Extract a centered mean 1D spike waveform from a tracked unit by name."""
+        target = None
+        for sg in self.spike_groups:
+            ev = getattr(sg, "event", None)
+            if ev is not None and str(getattr(ev, "name", "") or "") == str(unit_name):
+                target = sg
+                break
+        if target is None:
+            return None
+        ch = (
+            getattr(target, "channel", "")
+            or getattr(target, "tracking_channel", "")
+            or self._candidate_active_channel()
+        )
+        erp = self.get_channel_erp(ch) if ch else None
+        if erp is None:
+            return None
+        arr = np.asarray(getattr(erp, "magnitude", erp), dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+            return None
+        sr = self._candidate_sampling_rate()
+        half = max(2, int(round((float(width_ms) / 2.0) * sr / 1000.0)))
+        snippets = []
+        n_stims = arr.shape[0]
+        n_samples = arr.shape[1]
+        for stim, item in enumerate(getattr(target, "idx_arr", None) or []):
+            if item is None or stim >= n_stims:
+                continue
+            sample = item[0] if isinstance(item, (tuple, list)) else item
+            try:
+                s = int(sample)
+            except (TypeError, ValueError):
+                continue
+            if s - half < 0 or s + half + 1 > n_samples:
+                continue
+            snippets.append(arr[stim, s - half : s + half + 1])
+        if not snippets:
+            return None
+        mean_wf = np.mean(np.vstack(snippets), axis=0)
+        return [float(v) for v in mean_wf.tolist()]
+
     def _build_candidate_scan_snapshot(self, scope: str = "auto") -> Optional[Dict[str, Any]]:
         n_sweeps = len(self.event_signal) if self.event_signal is not None else 0
         if n_sweeps <= 0:
@@ -3711,7 +3766,15 @@ class ViewerState(QObject):
             else:
                 self._candidate_scan_truncated = False
 
-        channels = self._candidate_scan_channels()
+        channels = list(self._candidate_scan_channels())
+        avail_set = set(self.get_available_channels() or [])
+        for raw_item in getattr(cfg, "proposal_items", None) or []:
+            item = ProposalDetectorItem.from_dict(raw_item)
+            if not item.enabled:
+                continue
+            for ch in item.channels:
+                if ch not in channels and (not avail_set or ch in avail_set):
+                    channels.append(ch)
         arrays: Dict[str, np.ndarray] = {}
         offsets: Dict[str, int] = {}
         for channel in channels:
@@ -3782,6 +3845,30 @@ class ViewerState(QObject):
             if self.analog_signal is not None
             else None
         )
+        # Deep-copy config & proposal_items and resolve any unit:<name> templates
+        snapshot_items: List[ProposalDetectorItem] = []
+        for raw_item in getattr(self.candidate_config, "proposal_items", None) or []:
+            item_copy = ProposalDetectorItem.from_dict(raw_item)
+            if (
+                item_copy.enabled
+                and item_copy.algorithm == "template"
+                and item_copy.template_shape.startswith("unit:")
+                and not item_copy.params.get("template_waveform")
+            ):
+                unit_name = item_copy.template_shape[len("unit:") :].strip()
+                wf = self._extract_unit_template_waveform(
+                    unit_name, width_ms=item_copy.template_width_ms
+                )
+                if wf is not None:
+                    item_copy.params["template_waveform"] = wf
+            snapshot_items.append(item_copy)
+        snapshot_cfg = replace(
+            self.candidate_config,
+            detector_params=dict(self.candidate_config.detector_params or {}),
+            enabled_algorithms=list(self.candidate_config.enabled_algorithms or []),
+            scan_channels=list(self.candidate_config.scan_channels or []),
+            proposal_items=snapshot_items,
+        )
         return {
             "erp_by_channel": erp_by_channel,
             "sampling_rate_hz": self._candidate_sampling_rate(),
@@ -3789,7 +3876,7 @@ class ViewerState(QObject):
             "scan_end_stim": int(end),
             "existing_units": existing_units,
             "candidate_memory": candidate_memory,
-            "config": replace(self.candidate_config),
+            "config": snapshot_cfg,
             "waveform_units": units,
             "truncated": bool(self._candidate_scan_truncated),
         }
@@ -3878,6 +3965,17 @@ class ViewerState(QObject):
                         seen.add(s)
                         cleaned.append(s)
                 cfg.scan_channels = cleaned
+                continue
+            if key == "proposal_items":
+                cfg.proposal_items = [
+                    ProposalDetectorItem.from_dict(item) for item in (value or [])
+                ]
+                continue
+            if key == "min_rule_agreement":
+                cfg.min_rule_agreement = max(1, int(value or 1))
+                continue
+            if key == "harmonize_across_channels":
+                cfg.harmonize_across_channels = bool(value)
                 continue
             setattr(cfg, key, value)
             if key == "scan_interval_ms":
@@ -4136,6 +4234,10 @@ class ViewerState(QObject):
                     "notes_edited": bool(candidate.notes_edited),
                     "threshold_signal": float(candidate.threshold_signal),
                     "signal_units": candidate.signal_units,
+                    "proposal_reason": str(getattr(candidate, "proposal_reason", "") or ""),
+                    "matched_rules": [
+                        dict(r) for r in (getattr(candidate, "matched_rules", None) or [])
+                    ],
                 }
             )
         return {"version": 1, "candidates": candidates}
@@ -4275,6 +4377,10 @@ class ViewerState(QObject):
                 notes_edited=bool(item.get("notes_edited", False)),
                 threshold_signal=float(item.get("threshold_signal", 0.0) or 0.0),
                 signal_units=str(item.get("signal_units", "") or ""),
+                proposal_reason=str(item.get("proposal_reason", "") or ""),
+                matched_rules=[
+                    dict(r) for r in (item.get("matched_rules") or []) if isinstance(r, dict)
+                ],
             )
             tracking = dict(item.get("tracking") or {})
             candidate.tracking_window_ms = float(
