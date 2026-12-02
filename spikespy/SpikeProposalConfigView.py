@@ -471,9 +471,47 @@ class SpikeProposalConfigView(QWidget):
         self.combo_rule_algo.currentIndexChanged.connect(self._on_rule_algo_changed)
         rule_form.addRow("Algorithm:", self.combo_rule_algo)
 
-        self.combo_rule_channel = QComboBox(self.rule_editor_widget)
-        self.combo_rule_channel.currentIndexChanged.connect(self._on_rule_editor_changed)
-        rule_form.addRow("Channel:", self.combo_rule_channel)
+        rule_ch_widget = QWidget(self.rule_editor_widget)
+        rule_ch_layout = QVBoxLayout(rule_ch_widget)
+        rule_ch_layout.setContentsMargins(0, 0, 0, 0)
+        rule_ch_layout.setSpacing(3)
+
+        rule_ch_ctrl = QHBoxLayout()
+        rule_ch_ctrl.setContentsMargins(0, 0, 0, 0)
+        rule_ch_ctrl.setSpacing(4)
+        self.chk_rule_use_global_channels = QCheckBox(
+            "Use Global Scan Channels", rule_ch_widget
+        )
+        self.chk_rule_use_global_channels.setToolTip(
+            "When checked, this rule monitors all channels selected in 'Channels to Scan'. "
+            "Uncheck or toggle individual channels below to monitor a custom subset."
+        )
+        self.chk_rule_use_global_channels.toggled.connect(
+            self._on_rule_use_global_channels_toggled
+        )
+        rule_ch_ctrl.addWidget(self.chk_rule_use_global_channels)
+
+        self.btn_rule_channels_all = QPushButton("All", rule_ch_widget)
+        self.btn_rule_channels_all.setToolTip("Monitor all available channels in this rule")
+        self.btn_rule_channels_all.clicked.connect(self._on_rule_channels_all_clicked)
+        rule_ch_ctrl.addWidget(self.btn_rule_channels_all)
+
+        self.btn_rule_channels_none = QPushButton("None", rule_ch_widget)
+        self.btn_rule_channels_none.setToolTip("Uncheck all channels in this rule")
+        self.btn_rule_channels_none.clicked.connect(self._on_rule_channels_none_clicked)
+        rule_ch_ctrl.addWidget(self.btn_rule_channels_none)
+        rule_ch_ctrl.addStretch(1)
+        rule_ch_layout.addLayout(rule_ch_ctrl)
+
+        self.list_rule_channels = QListWidget(rule_ch_widget)
+        self.list_rule_channels.setMinimumHeight(56)
+        self.list_rule_channels.setMaximumHeight(96)
+        self.list_rule_channels.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Preferred
+        )
+        self.list_rule_channels.itemChanged.connect(self._on_rule_channel_item_changed)
+        rule_ch_layout.addWidget(self.list_rule_channels)
+        rule_form.addRow("Channels:", rule_ch_widget)
 
         thresh_row = QHBoxLayout()
         thresh_row.setContentsMargins(0, 0, 0, 0)
@@ -1203,16 +1241,7 @@ class SpikeProposalConfigView(QWidget):
                     if any(x is not None for x in idx_arr):
                         unit_names.append(uname)
 
-        prev_ch = self.combo_rule_channel.currentData()
-        with QSignalBlocker(self.combo_rule_channel):
-            self.combo_rule_channel.clear()
-            self.combo_rule_channel.addItem("All Scanned Channels", "")
-            for ch in avail:
-                self.combo_rule_channel.addItem(ch, ch)
-            if prev_ch:
-                idx = self.combo_rule_channel.findData(prev_ch)
-                if idx >= 0:
-                    self.combo_rule_channel.setCurrentIndex(idx)
+        self._refresh_rule_channels_list()
 
         prev_shape = self.combo_rule_shape.currentData()
         with QSignalBlocker(self.combo_rule_shape):
@@ -1226,6 +1255,57 @@ class SpikeProposalConfigView(QWidget):
                 idx = self.combo_rule_shape.findData(prev_shape)
                 if idx >= 0:
                     self.combo_rule_shape.setCurrentIndex(idx)
+
+    def _refresh_rule_channels_list(
+        self, rule_channels: Optional[List[str]] = None
+    ) -> None:
+        avail: List[str] = []
+        if self.state is not None and hasattr(self.state, "get_available_channels"):
+            try:
+                avail = [
+                    str(c).strip()
+                    for c in (self.state.get_available_channels() or [])
+                    if str(c).strip()
+                ]
+            except Exception:
+                avail = []
+        if rule_channels is None:
+            row = self.list_proposal_items.currentRow()
+            if 0 <= row < len(self._proposal_items):
+                rule_channels = list(self._proposal_items[row].channels)
+            else:
+                rule_channels = []
+        selected = [str(c).strip() for c in rule_channels if str(c).strip()]
+        all_channels = list(avail)
+        for ch in selected:
+            if ch not in all_channels:
+                all_channels.append(ch)
+        use_global = len(selected) == 0
+        checked_set = set(selected)
+        with (
+            QSignalBlocker(self.chk_rule_use_global_channels),
+            QSignalBlocker(self.list_rule_channels),
+        ):
+            self.chk_rule_use_global_channels.setChecked(use_global)
+            self.list_rule_channels.clear()
+            for ch in all_channels:
+                item = QListWidgetItem(ch)
+                item.setData(Qt.UserRole, ch)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if ch in checked_set else Qt.Unchecked)
+                self.list_rule_channels.addItem(item)
+
+    def _selected_rule_channels(self) -> List[str]:
+        if self.chk_rule_use_global_channels.isChecked():
+            return []
+        selected: List[str] = []
+        for row in range(self.list_rule_channels.count()):
+            item = self.list_rule_channels.item(row)
+            if item is not None and item.checkState() == Qt.Checked:
+                ch = str(item.data(Qt.UserRole) or item.text() or "").strip()
+                if ch:
+                    selected.append(ch)
+        return selected
 
     def _populate_rule_unit_combo(self, algo: str, current_unit: str = "") -> None:
         algo_l = str(algo or "peak_crossing").strip().lower()
@@ -1319,7 +1399,6 @@ class SpikeProposalConfigView(QWidget):
         with (
             QSignalBlocker(self.edit_rule_name),
             QSignalBlocker(self.combo_rule_algo),
-            QSignalBlocker(self.combo_rule_channel),
             QSignalBlocker(self.spin_rule_threshold),
             QSignalBlocker(self.combo_rule_unit),
             QSignalBlocker(self.combo_rule_polarity),
@@ -1338,11 +1417,7 @@ class SpikeProposalConfigView(QWidget):
             if aidx >= 0:
                 self.combo_rule_algo.setCurrentIndex(aidx)
 
-            ch_val = rule.channels[0] if rule.channels else ""
-            if ch_val and self.combo_rule_channel.findData(ch_val) < 0:
-                self.combo_rule_channel.addItem(ch_val, ch_val)
-            cidx = self.combo_rule_channel.findData(ch_val)
-            self.combo_rule_channel.setCurrentIndex(max(0, cidx))
+            self._refresh_rule_channels_list(list(rule.channels))
 
             self._populate_rule_unit_combo(algo_key, rule.threshold_unit)
             self._update_rule_editor_visibility(algo_key, rule.threshold_unit)
@@ -1492,6 +1567,62 @@ class SpikeProposalConfigView(QWidget):
         self._update_proposal_list_row_text(row)
         self._push_config_to_state()
 
+    @Slot(bool)
+    def _on_rule_use_global_channels_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        if checked:
+            with QSignalBlocker(self.list_rule_channels):
+                for r in range(self.list_rule_channels.count()):
+                    it = self.list_rule_channels.item(r)
+                    if it is not None:
+                        it.setCheckState(Qt.Unchecked)
+        self._on_rule_editor_changed()
+
+    @Slot()
+    def _on_rule_channels_all_clicked(self) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            with QSignalBlocker(self.chk_rule_use_global_channels):
+                self.chk_rule_use_global_channels.setChecked(False)
+            with QSignalBlocker(self.list_rule_channels):
+                for r in range(self.list_rule_channels.count()):
+                    it = self.list_rule_channels.item(r)
+                    if it is not None:
+                        it.setCheckState(Qt.Checked)
+        finally:
+            self._syncing = False
+        self._on_rule_editor_changed()
+
+    @Slot()
+    def _on_rule_channels_none_clicked(self) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            with QSignalBlocker(self.chk_rule_use_global_channels):
+                self.chk_rule_use_global_channels.setChecked(False)
+            with QSignalBlocker(self.list_rule_channels):
+                for r in range(self.list_rule_channels.count()):
+                    it = self.list_rule_channels.item(r)
+                    if it is not None:
+                        it.setCheckState(Qt.Unchecked)
+        finally:
+            self._syncing = False
+        self._on_rule_editor_changed()
+
+    @Slot(QListWidgetItem)
+    def _on_rule_channel_item_changed(
+        self, _item: Optional[QListWidgetItem] = None
+    ) -> None:
+        if self._syncing:
+            return
+        with QSignalBlocker(self.chk_rule_use_global_channels):
+            self.chk_rule_use_global_channels.setChecked(False)
+        self._on_rule_editor_changed()
+
     def _on_rule_editor_changed(self, *_args) -> None:
         if self._syncing:
             return
@@ -1501,8 +1632,7 @@ class SpikeProposalConfigView(QWidget):
         rule = self._proposal_items[row]
         rule.name = str(self.edit_rule_name.text() or "").strip()
         rule.algorithm = str(self.combo_rule_algo.currentData() or "peak_crossing")
-        ch = str(self.combo_rule_channel.currentData() or "").strip()
-        rule.channels = [ch] if ch else []
+        rule.channels = self._selected_rule_channels()
         rule.threshold = float(self.spin_rule_threshold.value())
         rule.threshold_unit = str(self.combo_rule_unit.currentData() or "std")
         rule.polarity = str(self.combo_rule_polarity.currentData() or "both")

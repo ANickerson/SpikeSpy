@@ -381,14 +381,19 @@ def test_proposal_config_view_rules_ui_reason_display_and_persistence(qtbot):
     for w in (config_view, info_view, table_view):
         qtbot.addWidget(w)
 
+    def _check_rule_channels(view, target_channels):
+        view.btn_rule_channels_none.click()
+        for r in range(view.list_rule_channels.count()):
+            it = view.list_rule_channels.item(r)
+            if it.text() in target_channels:
+                it.setCheckState(Qt.Checked)
+
     # Add Peak Crossing rule on CH1 in mV via UI
     config_view.btn_add_peak_rule.click()
     assert config_view.list_proposal_items.count() == 1
     assert not config_view.rule_editor_widget.isHidden()
 
-    ch1_idx = config_view.combo_rule_channel.findData("CH1")
-    assert ch1_idx >= 0
-    config_view.combo_rule_channel.setCurrentIndex(ch1_idx)
+    _check_rule_channels(config_view, {"CH1"})
     mv_idx = config_view.combo_rule_unit.findData("mV")
     assert mv_idx >= 0
     config_view.combo_rule_unit.setCurrentIndex(mv_idx)
@@ -397,9 +402,7 @@ def test_proposal_config_view_rules_ui_reason_display_and_persistence(qtbot):
     # Add Template Match rule on CH1 with biphasic_neg_pos
     config_view.btn_add_template_rule.click()
     assert config_view.list_proposal_items.count() == 2
-    config_view.combo_rule_channel.setCurrentIndex(
-        config_view.combo_rule_channel.findData("CH1")
-    )
+    _check_rule_channels(config_view, {"CH1"})
     config_view.spin_rule_threshold.setValue(0.65)
 
     assert len(state.candidate_config.proposal_items) == 2
@@ -457,3 +460,45 @@ def test_proposal_config_view_rules_ui_reason_display_and_persistence(qtbot):
     assert len(restored) == 1
     assert "Harmonized (2 rules)" in restored[0].proposal_reason
     assert len(restored[0].matched_rules) == 2
+
+
+def test_per_rule_multi_channel_set_selection_in_ui(qtbot):
+    fs_hz = 10000.0
+    rng = np.random.default_rng(123)
+    erp_ch0 = rng.normal(0.0, 0.015, size=(16, 500)).astype(np.float64)
+    erp_ch1 = rng.normal(0.0, 0.015, size=(16, 500)).astype(np.float64)
+    erp_ch2 = rng.normal(0.0, 0.015, size=(16, 500)).astype(np.float64)
+    biphasic = generate_template_shape("biphasic_neg_pos", fs_hz, width_ms=2.0)
+    _inject_shape(erp_ch0, 120, biphasic, [2.0] * 16)
+    _inject_shape(erp_ch1, 220, biphasic, [2.0] * 16)
+    _inject_shape(erp_ch2, 320, biphasic, [2.0] * 16)
+
+    state = _make_multich_state_with_erps(
+        {"CH0": erp_ch0, "CH1": erp_ch1, "CH2": erp_ch2}, fs_hz=fs_hz
+    )
+    view = SpikeProposalConfigView(state=state)
+    qtbot.addWidget(view)
+
+    # Add a Peak Crossing rule and monitor specifically the channel set {CH1, CH2}
+    view.btn_add_peak_rule.click()
+    assert view.chk_rule_use_global_channels.isChecked()
+    assert view.list_rule_channels.count() == 3
+
+    for r in range(view.list_rule_channels.count()):
+        it = view.list_rule_channels.item(r)
+        if it.text() in ("CH1", "CH2"):
+            it.setCheckState(Qt.Checked)
+
+    assert not view.chk_rule_use_global_channels.isChecked()
+    assert state.candidate_config.proposal_items[0].channels == ["CH1", "CH2"]
+    assert "CH1, CH2" in view.list_proposal_items.item(0).text()
+
+    assert view.trigger_scan(synchronous=True)
+    assert {c.channel for c in state.get_visible_candidates()} == {"CH1", "CH2"}
+
+    # Clicking "All" monitors all 3 channels; toggling "Use Global Scan Channels" resets to []
+    view.btn_rule_channels_all.click()
+    assert state.candidate_config.proposal_items[0].channels == ["CH0", "CH1", "CH2"]
+    view.chk_rule_use_global_channels.setChecked(True)
+    assert state.candidate_config.proposal_items[0].channels == []
+
