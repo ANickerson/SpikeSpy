@@ -287,3 +287,126 @@ def test_mdi_cockpit_telemetry_shortcuts_jump_menu_and_unsaved_guard(qtbot):
     mdi_offline._on_space_pressed()
     # Should stay follow_live=True (did not toggle follow_live in offline static session)
     assert offline_state.follow_live is True
+
+
+def test_configurable_protocol_phases_dialog_menu_and_shortcuts(qtbot):
+    from spikespy.SpikeSpy import ProtocolPhasesDialog
+
+    # 1. Dialog add, reorder, remove, reset defaults
+    defaults = ["Phase A", "Phase B"]
+    dlg = ProtocolPhasesDialog(phases=["Phase A", "Phase B"], defaults=defaults)
+    qtbot.addWidget(dlg)
+
+    dlg.edit_new_phase.setText("Phase C")
+    dlg._add_phase()
+    assert dlg.get_phases() == ["Phase A", "Phase B", "Phase C"]
+
+    # Move Phase C up one slot
+    dlg.list_phases.setCurrentRow(2)
+    dlg._move_selected(-1)
+    assert dlg.get_phases() == ["Phase A", "Phase C", "Phase B"]
+
+    # Remove Phase C
+    dlg._remove_selected()
+    assert dlg.get_phases() == ["Phase A", "Phase B"]
+
+    # Reset restores defaults
+    dlg.edit_new_phase.setText("Custom X")
+    dlg._add_phase()
+    dlg._reset_defaults()
+    assert dlg.get_phases() == defaults
+
+    # 2. MdiView.set_protocol_phases rebuilds menu, shortcuts, and persists to settings_file
+    state = _make_live_state_with_sweeps(n_sweeps=3)
+    mdi = MdiView(state=state, check_updates=False)
+    qtbot.addWidget(mdi)
+
+    orig_saved = mdi.settings_file.value("protocol_phases", None)
+    try:
+        custom_phases = ["Warmup", "1 Hz Stim", "Capsaicin", "Washout"]
+        mdi.set_protocol_phases(custom_phases, persist=True)
+
+        assert mdi.get_protocol_phases() == custom_phases
+        menu_labels = [
+            a.text()
+            for a in mdi.btn_add_marker.menu().actions()
+            if not a.isSeparator()
+        ]
+        for label in custom_phases:
+            assert label in menu_labels
+        assert any("Configure Phases" in lbl for lbl in menu_labels)
+
+        # Shortcuts rebuilt to match custom phases (Ctrl+1..Ctrl+4)
+        assert len(mdi.shortcut_protocol_markers) == 4
+        assert [sc.key().toString() for sc in mdi.shortcut_protocol_markers] == [
+            "Ctrl+1",
+            "Ctrl+2",
+            "Ctrl+3",
+            "Ctrl+4",
+        ]
+
+        # Reloading from settings_file restores the persisted custom phases
+        assert mdi._load_protocol_phases() == custom_phases
+    finally:
+        if orig_saved is None:
+            mdi.settings_file.remove("protocol_phases")
+        else:
+            mdi.settings_file.setValue("protocol_phases", orig_saved)
+        mdi.settings_file.sync()
+
+
+def test_saved_layouts_in_dropdown_and_configurable(qtbot):
+    state = _make_live_state_with_sweeps(n_sweeps=3)
+    mdi = MdiView(state=state, check_updates=False)
+    qtbot.addWidget(mdi)
+
+    test_names = ["_TestLayoutAlpha", "_TestLayoutBeta", "_TestLayoutRenamed"]
+    orig_order = mdi.settings_file.value("saved_layout_order", None)
+    try:
+        # Clean any leftovers before test
+        for n in test_names:
+            mdi.delete_saved_perspective(n)
+
+        mdi.save_perspective_as("_TestLayoutAlpha")
+        mdi.save_perspective_as("_TestLayoutBeta")
+
+        # Both appear directly in the Layouts dropdown (no separate Load dialog item)
+        menu_texts = [
+            a.text()
+            for a in mdi.btn_layouts.menu().actions()
+            if not a.isSeparator()
+        ]
+        assert "⭐ _TestLayoutAlpha" in menu_texts
+        assert "⭐ _TestLayoutBeta" in menu_texts
+        assert "Load Saved Layout..." not in menu_texts
+        assert mdi.manage_layouts_menu is not None
+
+        # Reorder Beta above Alpha
+        mdi.move_saved_perspective("_TestLayoutBeta", -1)
+        saved = mdi.get_saved_perspectives()
+        assert saved.index("_TestLayoutBeta") < saved.index("_TestLayoutAlpha")
+
+        # Rename Alpha -> Renamed
+        assert mdi.rename_saved_perspective("_TestLayoutAlpha", "_TestLayoutRenamed") is True
+        saved = mdi.get_saved_perspectives()
+        assert "_TestLayoutAlpha" not in saved
+        assert "_TestLayoutRenamed" in saved
+        menu_texts = [a.text() for a in mdi.btn_layouts.menu().actions() if not a.isSeparator()]
+        assert "⭐ _TestLayoutRenamed" in menu_texts
+
+        # Delete both
+        assert mdi.delete_saved_perspective("_TestLayoutBeta") is True
+        assert mdi.delete_saved_perspective("_TestLayoutRenamed") is True
+        saved = mdi.get_saved_perspectives()
+        assert "_TestLayoutBeta" not in saved
+        assert "_TestLayoutRenamed" not in saved
+    finally:
+        for n in test_names:
+            mdi.delete_saved_perspective(n)
+        if orig_order is None:
+            mdi.settings_file.remove("saved_layout_order")
+        else:
+            mdi.settings_file.setValue("saved_layout_order", orig_order)
+        mdi.settings_file.sync()
+
+

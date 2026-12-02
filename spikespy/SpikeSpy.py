@@ -1,5 +1,6 @@
 import cProfile
 import copy
+import json
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -36,10 +37,14 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QInputDialog,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMdiArea,
     QMdiSubWindow,
@@ -145,6 +150,137 @@ if _has_pg:
     )
 
 suggestors: Dict[str, UnitSuggestor] = {}
+
+
+class ProtocolPhasesDialog(QDialog):
+    """Dialog for adding, editing, reordering, and removing protocol marker phases."""
+
+    def __init__(
+        self,
+        phases: List[str],
+        defaults: List[str],
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Configure Protocol Phases")
+        self.setMinimumSize(420, 340)
+        self._defaults = list(defaults)
+
+        layout = QVBoxLayout(self)
+
+        hint = QLabel(
+            "Customize protocol phases for quick tagging. "
+            "The first 9 phases are automatically assigned Ctrl+1 through Ctrl+9.",
+            self,
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        add_row = QHBoxLayout()
+        self.edit_new_phase = QLineEdit(self)
+        self.edit_new_phase.setPlaceholderText("New phase name (e.g., 2 Hz Tetanus Start)...")
+        self.edit_new_phase.returnPressed.connect(self._add_phase)
+        self.btn_add = QPushButton("Add", self)
+        self.btn_add.clicked.connect(self._add_phase)
+        add_row.addWidget(self.edit_new_phase, 1)
+        add_row.addWidget(self.btn_add)
+        layout.addLayout(add_row)
+
+        list_row = QHBoxLayout()
+        self.list_phases = QListWidget(self)
+        self.list_phases.setDragDropMode(QAbstractItemView.InternalMove)
+        self.list_phases.setDefaultDropAction(Qt.MoveAction)
+        self.list_phases.setSelectionMode(QAbstractItemView.SingleSelection)
+        list_row.addWidget(self.list_phases, 1)
+
+        side_btns = QVBoxLayout()
+        self.btn_up = QPushButton("↑ Up", self)
+        self.btn_up.clicked.connect(lambda: self._move_selected(-1))
+        self.btn_down = QPushButton("↓ Down", self)
+        self.btn_down.clicked.connect(lambda: self._move_selected(1))
+        self.btn_rename = QPushButton("Rename", self)
+        self.btn_rename.clicked.connect(self._rename_selected)
+        self.btn_remove = QPushButton("Remove", self)
+        self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_reset = QPushButton("Reset Defaults", self)
+        self.btn_reset.clicked.connect(self._reset_defaults)
+        for btn in (self.btn_up, self.btn_down, self.btn_rename, self.btn_remove):
+            side_btns.addWidget(btn)
+        side_btns.addStretch(1)
+        side_btns.addWidget(self.btn_reset)
+        list_row.addLayout(side_btns)
+        layout.addLayout(list_row, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._populate(phases)
+
+    def _populate(self, phases: List[str]):
+        self.list_phases.clear()
+        for label in phases:
+            text = str(label).strip()
+            if not text:
+                continue
+            item = QListWidgetItem(text)
+            item.setFlags(item.flags() | Qt.ItemIsEditable)
+            self.list_phases.addItem(item)
+
+    def _add_phase(self):
+        text = self.edit_new_phase.text().strip()
+        if not text:
+            return
+        existing = [
+            self.list_phases.item(i).text().strip()
+            for i in range(self.list_phases.count())
+        ]
+        if text in existing:
+            self.list_phases.setCurrentRow(existing.index(text))
+            self.edit_new_phase.clear()
+            return
+        item = QListWidgetItem(text)
+        item.setFlags(item.flags() | Qt.ItemIsEditable)
+        self.list_phases.addItem(item)
+        self.list_phases.setCurrentItem(item)
+        self.edit_new_phase.clear()
+
+    def _move_selected(self, delta: int):
+        row = self.list_phases.currentRow()
+        if row < 0:
+            return
+        new_row = row + delta
+        if not (0 <= new_row < self.list_phases.count()):
+            return
+        item = self.list_phases.takeItem(row)
+        self.list_phases.insertItem(new_row, item)
+        self.list_phases.setCurrentRow(new_row)
+
+    def _rename_selected(self):
+        item = self.list_phases.currentItem()
+        if item is not None:
+            self.list_phases.editItem(item)
+
+    def _remove_selected(self):
+        row = self.list_phases.currentRow()
+        if row >= 0:
+            self.list_phases.takeItem(row)
+
+    def _reset_defaults(self):
+        self._populate(self._defaults)
+
+    def get_phases(self) -> List[str]:
+        phases: List[str] = []
+        seen = set()
+        for i in range(self.list_phases.count()):
+            text = self.list_phases.item(i).text().strip()
+            if text and text not in seen:
+                seen.add(text)
+                phases.append(text)
+        return phases
 
 
 class MdiView(QMainWindow):
@@ -415,6 +551,9 @@ class MdiView(QMainWindow):
     def save_perspective_as(self, name: str):
         if not name:
             return
+        name = str(name).strip()
+        if not name:
+            return
         logging.info(f"Saving perspective '{name}' to settings file: {self.settings_file.fileName()}")
         self.dock_manager.addPerspective(name)
         group_key = f"perspective_{name}" if name != "main" else "view"
@@ -443,7 +582,176 @@ class MdiView(QMainWindow):
 
         self.settings_file.endArray()
         self.settings_file.endGroup()
+        if name != "main":
+            order = self._load_saved_layout_order()
+            if name not in order:
+                order.append(name)
+                self._save_saved_layout_order(order)
         self.settings_file.sync()
+        self._rebuild_layouts_menu()
+
+    def _load_saved_layout_order(self) -> List[str]:
+        raw = None
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            raw = self.settings_file.value("saved_layout_order", None)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    return [str(x).strip() for x in data if str(x).strip()]
+            except Exception:
+                return []
+        elif isinstance(raw, (list, tuple)):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        return []
+
+    def _save_saved_layout_order(self, order: List[str]) -> None:
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            seen = set()
+            cleaned = []
+            for item in order or []:
+                s = str(item).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    cleaned.append(s)
+            self.settings_file.setValue("saved_layout_order", json.dumps(cleaned))
+            self.settings_file.sync()
+
+    def get_saved_perspectives(self) -> List[str]:
+        """Return all saved layout names in user-configured order."""
+        discovered: List[str] = []
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            for g in self.settings_file.childGroups():
+                if g.startswith("perspective_"):
+                    p_name = g[len("perspective_") :]
+                    if p_name and p_name not in discovered:
+                        discovered.append(p_name)
+        if hasattr(self, "dock_manager") and self.dock_manager is not None:
+            for p_name in list(self.dock_manager.perspectiveNames()):
+                if p_name and p_name != "main" and p_name not in discovered:
+                    discovered.append(p_name)
+
+        saved_order = self._load_saved_layout_order()
+        ordered: List[str] = [n for n in saved_order if n in discovered]
+        for n in discovered:
+            if n not in ordered:
+                ordered.append(n)
+        return ordered
+
+    def reorder_saved_perspectives(self, order: List[str]) -> List[str]:
+        """Persist a new display order for saved layouts in the Layouts dropdown."""
+        existing = self.get_saved_perspectives()
+        new_order = [n for n in order if n in existing]
+        for n in existing:
+            if n not in new_order:
+                new_order.append(n)
+        self._save_saved_layout_order(new_order)
+        self._rebuild_layouts_menu()
+        return new_order
+
+    def move_saved_perspective(self, name: str, delta: int) -> List[str]:
+        """Move a saved layout up (-1) or down (+1) in the Layouts dropdown."""
+        order = self.get_saved_perspectives()
+        if name not in order:
+            return order
+        idx = order.index(name)
+        new_idx = idx + int(delta)
+        if not (0 <= new_idx < len(order)):
+            return order
+        order[idx], order[new_idx] = order[new_idx], order[idx]
+        return self.reorder_saved_perspectives(order)
+
+    def delete_saved_perspective(self, name: str) -> bool:
+        """Delete a saved layout from QSettings and the dock manager."""
+        name = str(name or "").strip()
+        if not name:
+            return False
+        removed = False
+        if hasattr(self, "dock_manager") and self.dock_manager is not None:
+            if name in self.dock_manager.perspectiveNames():
+                try:
+                    self.dock_manager.removePerspective(name)
+                    removed = True
+                except Exception:
+                    pass
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            group_key = f"perspective_{name}"
+            if group_key in self.settings_file.childGroups():
+                self.settings_file.remove(group_key)
+                removed = True
+            order = [n for n in self._load_saved_layout_order() if n != name]
+            self._save_saved_layout_order(order)
+            self.settings_file.sync()
+        self._rebuild_layouts_menu()
+        if removed:
+            sb = self.statusBar()
+            if sb is not None:
+                sb.showMessage(f"Deleted saved layout '{name}'", 2500)
+        return removed
+
+    def rename_saved_perspective(self, old_name: str, new_name: str) -> bool:
+        """Rename a saved layout in QSettings while preserving its dock arrangement and order."""
+        old_name = str(old_name or "").strip()
+        new_name = str(new_name or "").strip()
+        if not old_name or not new_name or old_name == new_name:
+            return False
+        if not (hasattr(self, "settings_file") and self.settings_file is not None):
+            return False
+
+        old_group = f"perspective_{old_name}"
+        new_group = f"perspective_{new_name}"
+        if old_group not in self.settings_file.childGroups():
+            return False
+
+        # Read all keys under old_group
+        self.settings_file.beginGroup(old_group)
+        keys = list(self.settings_file.allKeys())
+        copied = [(k, self.settings_file.value(k)) for k in keys]
+        self.settings_file.endGroup()
+
+        # Write under new_group, updating stored perspective name entries
+        self.settings_file.remove(new_group)
+        self.settings_file.beginGroup(new_group)
+        for k, v in copied:
+            if (k == old_name or k.endswith(f"/{old_name}")):
+                new_k = k[: -len(old_name)] + new_name
+                self.settings_file.setValue(new_k, v)
+            elif k.endswith("/Name") and v == old_name:
+                self.settings_file.setValue(k, new_name)
+            else:
+                self.settings_file.setValue(k, v)
+        self.settings_file.endGroup()
+
+        self.settings_file.remove(old_group)
+        if hasattr(self, "dock_manager") and self.dock_manager is not None:
+            if old_name in self.dock_manager.perspectiveNames():
+                try:
+                    self.dock_manager.removePerspective(old_name)
+                except Exception:
+                    pass
+
+        order = self._load_saved_layout_order()
+        if old_name in order:
+            order = [new_name if n == old_name else n for n in order]
+        elif new_name not in order:
+            order.append(new_name)
+        self._save_saved_layout_order(order)
+        self.settings_file.sync()
+        self._rebuild_layouts_menu()
+        sb = self.statusBar()
+        if sb is not None:
+            sb.showMessage(f"Renamed layout '{old_name}' → '{new_name}'", 2500)
+        return True
+
+    def _prompt_rename_perspective(self, old_name: str):
+        app = QApplication.instance()
+        if app is not None and app.platformName() == "offscreen":
+            return
+        new_name, ok = QInputDialog.getText(
+            self, "Rename Layout", f"New name for '{old_name}':", text=old_name
+        )
+        if ok and new_name and new_name.strip():
+            self.rename_saved_perspective(old_name, new_name.strip())
 
     def load_perspective(self, name: str) -> bool:
         if not name:
@@ -516,13 +824,7 @@ class MdiView(QMainWindow):
             self.save_perspective_as(name.strip())
 
     def prompt_load_perspective(self):
-        names = list(self.dock_manager.perspectiveNames())
-        all_groups = self.settings_file.childGroups()
-        for g in all_groups:
-            if g.startswith("perspective_"):
-                p_name = g[len("perspective_") :]
-                if p_name not in names:
-                    names.append(p_name)
+        names = self.get_saved_perspectives()
         if not names:
             if QApplication.instance() and QApplication.instance().platformName() != "offscreen":
                 QMessageBox.information(self, "No Layouts", "No saved layouts found.")
@@ -534,6 +836,84 @@ class MdiView(QMainWindow):
             selected, ok = QInputDialog.getItem(self, "Load Layout", "Select Layout:", names, 0, False)
         if ok and selected:
             self.load_perspective(selected)
+
+    def _rebuild_layouts_menu(self) -> None:
+        menu = getattr(self, "_layout_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+
+        menu.addAction(
+            "🔍 Live Search Layout (Electrode Hunting)",
+            lambda: self.apply_default_layout("Live Search Layout (Electrode Hunting)"),
+        )
+        menu.addAction(
+            "🎯 Live Tracking Layout (Protocol Execution)",
+            lambda: self.apply_default_layout("Live Tracking Layout (Protocol Execution)"),
+        )
+        menu.addSeparator()
+        menu.addAction(
+            "Shared Channel Group Suite (Synced)",
+            lambda: self.apply_default_layout("Shared Channel Group Suite"),
+        )
+        menu.addAction(
+            "Default Analysis Layout",
+            lambda: self.apply_default_layout("Default Analysis Layout"),
+        )
+        menu.addAction(
+            "Dual Unit Compare",
+            lambda: self.apply_default_layout("Dual Unit Compare"),
+        )
+        menu.addAction(
+            "Single Trace Inspector",
+            lambda: self.apply_default_layout("Single Trace Inspector"),
+        )
+
+        saved_names = self.get_saved_perspectives()
+        menu.addSeparator()
+        if saved_names:
+            for idx, p_name in enumerate(saved_names):
+                menu.addAction(
+                    f"⭐ {p_name}",
+                    lambda _checked=False, name=p_name: self.load_perspective(name),
+                )
+            self.manage_layouts_menu = menu.addMenu("⚙ Manage Saved Layouts")
+            for idx, p_name in enumerate(saved_names):
+                sub = self.manage_layouts_menu.addMenu(p_name)
+                sub.addAction(
+                    "Update with Current Layout",
+                    lambda _checked=False, name=p_name: self.save_perspective_as(name),
+                )
+                sub.addAction(
+                    "Rename...",
+                    lambda _checked=False, name=p_name: self._prompt_rename_perspective(name),
+                )
+                act_up = sub.addAction(
+                    "↑ Move Up",
+                    lambda _checked=False, name=p_name: self.move_saved_perspective(name, -1),
+                )
+                act_up.setEnabled(idx > 0)
+                act_down = sub.addAction(
+                    "↓ Move Down",
+                    lambda _checked=False, name=p_name: self.move_saved_perspective(name, 1),
+                )
+                act_down.setEnabled(idx < len(saved_names) - 1)
+                sub.addSeparator()
+                sub.addAction(
+                    "Delete",
+                    lambda _checked=False, name=p_name: self.delete_saved_perspective(name),
+                )
+        else:
+            self.manage_layouts_menu = None
+            empty_act = menu.addAction("(No saved layouts)")
+            empty_act.setEnabled(False)
+
+        menu.addSeparator()
+        menu.addAction("Save Current Layout As...", self.prompt_save_perspective)
+        menu.addAction(
+            "Reset to Default Layout",
+            lambda: self.apply_default_layout("Default Analysis Layout"),
+        )
 
     def open_or_show_shared_channel_panel(self):
         """Opens or activates the permanent SharedChannelPanel tab in the sidebar."""
@@ -859,6 +1239,7 @@ class MdiView(QMainWindow):
         self.settings_file = QSettings(
             QSettings.Format.IniFormat, QSettings.Scope.UserScope, "spikespy"
         )
+        self._protocol_phases: List[str] = self._load_protocol_phases()
 
         self.window_options = window_options
         self.cur_windows = []
@@ -1001,42 +1382,10 @@ class MdiView(QMainWindow):
         self.btn_layouts = QToolButton(self)
         self.btn_layouts.setText("📐 Layouts ▾")
         self.btn_layouts.setPopupMode(QToolButton.InstantPopup)
-        layout_menu = QMenu(self.btn_layouts)
-
-        layout_menu.addAction(
-            "🔍 Live Search Layout (Electrode Hunting)",
-            lambda: self.apply_default_layout("Live Search Layout (Electrode Hunting)"),
-        )
-        layout_menu.addAction(
-            "🎯 Live Tracking Layout (Protocol Execution)",
-            lambda: self.apply_default_layout("Live Tracking Layout (Protocol Execution)"),
-        )
-        layout_menu.addSeparator()
-        layout_menu.addAction(
-            "Shared Channel Group Suite (Synced)",
-            lambda: self.apply_default_layout("Shared Channel Group Suite"),
-        )
-        layout_menu.addAction(
-            "Default Analysis Layout",
-            lambda: self.apply_default_layout("Default Analysis Layout"),
-        )
-        layout_menu.addAction(
-            "Dual Unit Compare",
-            lambda: self.apply_default_layout("Dual Unit Compare"),
-        )
-        layout_menu.addAction(
-            "Single Trace Inspector",
-            lambda: self.apply_default_layout("Single Trace Inspector"),
-        )
-        layout_menu.addSeparator()
-        layout_menu.addAction("Save Current Layout As...", self.prompt_save_perspective)
-        layout_menu.addAction("Load Saved Layout...", self.prompt_load_perspective)
-        layout_menu.addAction(
-            "Reset to Default Layout",
-            lambda: self.apply_default_layout("Default Analysis Layout"),
-        )
-
-        self.btn_layouts.setMenu(layout_menu)
+        self._layout_menu = QMenu(self.btn_layouts)
+        self._layout_menu.aboutToShow.connect(self._rebuild_layouts_menu)
+        self.btn_layouts.setMenu(self._layout_menu)
+        self._rebuild_layouts_menu()
         self.toolbar.addWidget(self.btn_layouts)
 
         # 4. Live Cockpit Telemetry & Transport Bar
@@ -1071,20 +1420,10 @@ class MdiView(QMainWindow):
         self.btn_add_marker = QToolButton(self)
         self.btn_add_marker.setText("🏷 + Marker (M) ▾")
         self.btn_add_marker.setPopupMode(QToolButton.MenuButtonPopup)
-        self.btn_add_marker.setToolTip("Add a protocol marker at the current stimulus sweep (M / Ctrl+1..6)")
         self.btn_add_marker.clicked.connect(self.prompt_add_protocol_marker)
-        marker_menu = QMenu(self.btn_add_marker)
-        for preset_label in self._PROTOCOL_MARKER_PRESETS:
-            marker_menu.addAction(
-                preset_label,
-                lambda _checked=False, lbl=preset_label: self.add_quick_protocol_marker(lbl),
-            )
-        marker_menu.addSeparator()
-        marker_menu.addAction("Custom Marker (M)...", self.prompt_add_protocol_marker)
-        marker_menu.addSeparator()
-        self.marker_jump_menu = marker_menu.addMenu("Jump to Marker")
-        self.marker_jump_menu.aboutToShow.connect(self._populate_marker_jump_menu)
-        self.btn_add_marker.setMenu(marker_menu)
+        self._marker_menu = QMenu(self.btn_add_marker)
+        self.btn_add_marker.setMenu(self._marker_menu)
+        self._rebuild_protocol_marker_menu()
         self.toolbar.addWidget(self.btn_add_marker)
 
         self._live_checkpoint_tick_count = 0
@@ -1483,7 +1822,104 @@ class MdiView(QMainWindow):
         self.shortcut_marker.activated.connect(self.prompt_add_protocol_marker)
 
         self.shortcut_protocol_markers = []
-        for idx, preset_label in enumerate(self._PROTOCOL_MARKER_PRESETS, start=1):
+        self._rebuild_protocol_marker_shortcuts()
+
+    def _load_protocol_phases(self) -> List[str]:
+        """Load user-configured protocol phases from QSettings, falling back to defaults."""
+        raw = None
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            raw = self.settings_file.value("protocol_phases", None)
+        parsed: List[str] = []
+        if isinstance(raw, str) and raw.strip():
+            try:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    parsed = [str(x).strip() for x in data if str(x).strip()]
+            except Exception:
+                parsed = []
+        elif isinstance(raw, (list, tuple)):
+            parsed = [str(x).strip() for x in raw if str(x).strip()]
+        if not parsed:
+            return list(self._PROTOCOL_MARKER_PRESETS)
+        # Deduplicate while preserving order
+        seen = set()
+        result: List[str] = []
+        for label in parsed:
+            if label not in seen:
+                seen.add(label)
+                result.append(label)
+        return result or list(self._PROTOCOL_MARKER_PRESETS)
+
+    def _save_protocol_phases(self) -> None:
+        if hasattr(self, "settings_file") and self.settings_file is not None:
+            self.settings_file.setValue(
+                "protocol_phases", json.dumps(list(self._protocol_phases))
+            )
+            self.settings_file.sync()
+
+    def get_protocol_phases(self) -> List[str]:
+        """Return the currently configured protocol phase labels."""
+        phases = getattr(self, "_protocol_phases", None)
+        if not phases:
+            return list(self._PROTOCOL_MARKER_PRESETS)
+        return list(phases)
+
+    def set_protocol_phases(
+        self, phases: List[str], persist: bool = True
+    ) -> List[str]:
+        """Update configured protocol phases, rebuild menu & shortcuts, and optionally persist."""
+        cleaned: List[str] = []
+        seen = set()
+        for label in phases or []:
+            text = str(label).strip()
+            if text and text not in seen:
+                seen.add(text)
+                cleaned.append(text)
+        if not cleaned:
+            cleaned = list(self._PROTOCOL_MARKER_PRESETS)
+        self._protocol_phases = cleaned
+        if persist:
+            self._save_protocol_phases()
+        self._rebuild_protocol_marker_menu()
+        self._rebuild_protocol_marker_shortcuts()
+        return list(self._protocol_phases)
+
+    def _rebuild_protocol_marker_menu(self) -> None:
+        menu = getattr(self, "_marker_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        phases = self.get_protocol_phases()
+        for idx, preset_label in enumerate(phases, start=1):
+            act = menu.addAction(
+                preset_label,
+                lambda _checked=False, lbl=preset_label: self.add_quick_protocol_marker(lbl),
+            )
+            if idx <= 9:
+                act.setToolTip(f"Quick shortcut: Ctrl+{idx}")
+        menu.addSeparator()
+        menu.addAction("Custom Marker (M)...", self.prompt_add_protocol_marker)
+        menu.addAction("⚙ Configure Phases...", self.open_protocol_phases_dialog)
+        menu.addSeparator()
+        self.marker_jump_menu = menu.addMenu("Jump to Marker")
+        self.marker_jump_menu.aboutToShow.connect(self._populate_marker_jump_menu)
+        if hasattr(self, "btn_add_marker"):
+            n_hotkeys = min(len(phases), 9)
+            hotkey_hint = f" / Ctrl+1..{n_hotkeys}" if n_hotkeys > 0 else ""
+            self.btn_add_marker.setToolTip(
+                f"Add a protocol marker at the current stimulus sweep (M{hotkey_hint})"
+            )
+
+    def _rebuild_protocol_marker_shortcuts(self) -> None:
+        for sc in getattr(self, "shortcut_protocol_markers", []) or []:
+            try:
+                sc.setEnabled(False)
+                sc.setParent(None)
+                sc.deleteLater()
+            except RuntimeError:
+                pass
+        self.shortcut_protocol_markers = []
+        for idx, preset_label in enumerate(self.get_protocol_phases()[:9], start=1):
             sc = QShortcut(
                 QKeySequence(f"Ctrl+{idx}"), self, context=Qt.ApplicationShortcut
             )
@@ -1491,6 +1927,23 @@ class MdiView(QMainWindow):
                 lambda lbl=preset_label: self.add_quick_protocol_marker(lbl)
             )
             self.shortcut_protocol_markers.append(sc)
+
+    def open_protocol_phases_dialog(self) -> bool:
+        """Open the Configure Protocol Phases dialog and apply changes if accepted."""
+        dialog = ProtocolPhasesDialog(
+            phases=self.get_protocol_phases(),
+            defaults=list(self._PROTOCOL_MARKER_PRESETS),
+            parent=self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            self.set_protocol_phases(dialog.get_phases(), persist=True)
+            sb = self.statusBar()
+            if sb is not None:
+                sb.showMessage(
+                    f"Updated {len(self._protocol_phases)} protocol phase(s)", 2500
+                )
+            return True
+        return False
 
     def _active_viewer_state(self):
         """State backing the focused view (a container's local overlay if any)."""
@@ -1554,7 +2007,7 @@ class MdiView(QMainWindow):
         return None
 
     def prompt_add_protocol_marker(self):
-        presets = list(self._PROTOCOL_MARKER_PRESETS)
+        presets = self.get_protocol_phases()
         app = QApplication.instance()
         if app is not None and app.platformName() == "offscreen":
             return self.add_quick_protocol_marker("Marker")
