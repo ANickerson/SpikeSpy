@@ -141,7 +141,11 @@ class ContainerViewerState(QObject):
 
     def setStimNo(self, stimno: int, user_set: bool = True):
         # Manual navigation pauses following for this container only.
-        if user_set and self._follow_live:
+        if (
+            user_set
+            and self._follow_live
+            and not getattr(self._base, "offline_mode", False)
+        ):
             self._follow_live = False
             self.onFollowLiveChanged.emit(False)
             self.onFollowLiveEventsChanged.emit(False)

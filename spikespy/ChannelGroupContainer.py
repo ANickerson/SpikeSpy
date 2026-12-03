@@ -149,7 +149,7 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
             "When checked, this channel group automatically follows live streaming inputs."
         )
         self.chk_follow_live.toggled.connect(self._on_follow_live_toggled)
-        self.control_bar.addWidget(self.chk_follow_live)
+        self._act_follow_live = self.control_bar.addWidget(self.chk_follow_live)
 
         # Follow Live Events checkbox
         self.chk_follow_events = QCheckBox("Follow Events", self)
@@ -157,7 +157,7 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
             "Follow live new events (keep event index in sync with latest). Shortcut: Ctrl+L"
         )
         self.chk_follow_events.toggled.connect(self._on_follow_events_toggled)
-        self.control_bar.addWidget(self.chk_follow_events)
+        self._act_follow_events = self.control_bar.addWidget(self.chk_follow_events)
 
         # Sync Visuals checkbox
         self.chk_sync_visuals = QCheckBox("🔗 Sync Visuals", self)
@@ -383,7 +383,23 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
         if child_state is not None and hasattr(child_state, "onStimNoChange"):
             child_state.onStimNoChange.connect(self._sync_follow_events_checkbox)
             self._connections.append((child_state.onStimNoChange, self._sync_follow_events_checkbox))
+        if state is not None and hasattr(state, "onOfflineModeChanged"):
+            state.onOfflineModeChanged.connect(self._update_offline_mode_ui)
+            self._connections.append((state.onOfflineModeChanged, self._update_offline_mode_ui))
         self._sync_follow_events_checkbox()
+        self._update_offline_mode_ui()
+
+    def _update_offline_mode_ui(self, *args):
+        offline = bool(getattr(self.state, "offline_mode", False)) if self.state is not None else False
+        show_live = not offline
+        if hasattr(self, "_act_follow_live"):
+            self._act_follow_live.setVisible(show_live)
+        if hasattr(self, "_act_follow_events"):
+            self._act_follow_events.setVisible(show_live)
+        if hasattr(self, "chk_follow_live"):
+            self.chk_follow_live.setVisible(show_live)
+        if hasattr(self, "chk_follow_events"):
+            self.chk_follow_events.setVisible(show_live)
 
     def add_view_by_key(self, key: str) -> Optional[QWidget]:
         """Creates a child view by string key and adds it into this container."""

@@ -414,7 +414,25 @@ class ActiveUnitInfoView(QWidget):
                         self._state_connections.append((sig, self._on_state_signal))
                     except (TypeError, RuntimeError):
                         pass
+            if hasattr(self.state, "onOfflineModeChanged"):
+                try:
+                    self.state.onOfflineModeChanged.connect(self._update_offline_mode_ui)
+                    self._state_connections.append(
+                        (self.state.onOfflineModeChanged, self._update_offline_mode_ui)
+                    )
+                except (TypeError, RuntimeError):
+                    pass
+        self._update_offline_mode_ui()
         self.sync_from_unit()
+
+    def _update_offline_mode_ui(self, *args) -> None:
+        offline = (
+            bool(getattr(self.state, "offline_mode", False))
+            if self.state is not None
+            else False
+        )
+        if hasattr(self, "chk_auto_track"):
+            self.chk_auto_track.setVisible(not offline)
 
     @Slot()
     @Slot(int)

@@ -206,7 +206,23 @@ class TrackingView(QMainWindow):
                 sig.connect(self._on_state_unit_sync)
                 self._state_connections.append((sig, self._on_state_unit_sync))
 
+        if hasattr(self.state, "onOfflineModeChanged"):
+            self.state.onOfflineModeChanged.connect(self._update_offline_mode_ui)
+            self._state_connections.append(
+                (self.state.onOfflineModeChanged, self._update_offline_mode_ui)
+            )
+
+        self._update_offline_mode_ui()
         self.sync_from_active_unit()
+
+    def _update_offline_mode_ui(self, *args) -> None:
+        offline = (
+            bool(getattr(self.state, "offline_mode", False))
+            if self.state is not None
+            else False
+        )
+        if hasattr(self, "qcb_auto_track"):
+            self.qcb_auto_track.setVisible(not offline)
 
     def refresh_algorithms(self) -> None:
         """Populate algorithm combo box from SpikeDetectorRegistry."""

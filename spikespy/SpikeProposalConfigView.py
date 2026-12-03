@@ -1130,6 +1130,7 @@ class SpikeProposalConfigView(QWidget):
                 ("onCandidateSelectionChanged", self._on_candidate_selection_changed),
                 ("onCandidateScanStateChanged", self._on_scan_state_changed),
                 ("onStreamStateChanged", self._on_stream_state_changed),
+                ("onOfflineModeChanged", self._update_offline_mode_ui),
                 ("onLoadNewFile", self._on_channels_changed),
                 ("onChannelChange", self._on_channels_changed),
                 ("onUnitListChanged", self._on_units_changed),
@@ -1142,7 +1143,20 @@ class SpikeProposalConfigView(QWidget):
                         self._state_connections.append((sig, slot))
                     except (TypeError, RuntimeError):
                         pass
+        self._update_offline_mode_ui()
         self.sync_from_state()
+
+    def _update_offline_mode_ui(self, *args) -> None:
+        offline = (
+            bool(getattr(self.state, "offline_mode", False))
+            if self.state is not None
+            else False
+        )
+        show_live = not offline
+        if hasattr(self, "chk_auto_scan"):
+            self.chk_auto_scan.setVisible(show_live)
+        if hasattr(self, "grp_live_cadence"):
+            self.grp_live_cadence.setVisible(show_live)
 
     # ------------------------------------------------------------------
     # Dynamic detector parameter schema controls

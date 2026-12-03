@@ -532,7 +532,7 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
     def _update_live_paused_banner(self, *args):
         if not hasattr(self, "live_paused_banner"):
             return
-        if self.state is None:
+        if self.state is None or bool(getattr(self.state, "offline_mode", False)):
             self.live_paused_banner.setVisible(False)
             return
         ev_sig = getattr(self.state, "event_signal", None)
@@ -654,6 +654,8 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self._connect_state(self.state.onNewSpikeEvents, self._on_new_spike_events)
         if hasattr(self.state, "onFollowLiveChanged"):
             self._connect_state(self.state.onFollowLiveChanged, self._update_live_paused_banner)
+        if hasattr(self.state, "onOfflineModeChanged"):
+            self._connect_state(self.state.onOfflineModeChanged, self._update_live_paused_banner)
         if hasattr(self.state, "onUnitParamsChanged"):
             self._connect_state(self.state.onUnitParamsChanged, lambda *_: self._update_tracking_controls())
         if hasattr(self.state, "onContainerVisualSettingsChanged"):

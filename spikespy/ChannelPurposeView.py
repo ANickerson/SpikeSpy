@@ -1118,6 +1118,7 @@ class ChannelPurposeWidget(QWidget):
                 ("onLoadNewFile", self._on_state_data_changed),
                 ("onChannelGroupsChanged", self._on_state_channels_changed),
                 ("onStreamStateChanged", self._on_stream_state_changed),
+                ("onOfflineModeChanged", self._update_offline_mode_ui),
                 ("onLiveConfigChanged", self._on_state_live_config_changed),
                 ("onChannelRolesChanged", self._on_state_roles_changed),
             ):
@@ -1132,6 +1133,16 @@ class ChannelPurposeWidget(QWidget):
         self.refresh_available_channels()
         self._sync_from_state()
         self._update_record_no_visibility()
+        self._update_offline_mode_ui()
+
+    def _update_offline_mode_ui(self, *args) -> None:
+        offline = (
+            bool(getattr(self.state, "offline_mode", False))
+            if self.state is not None
+            else False
+        )
+        if hasattr(self, "chk_auto_apply_live"):
+            self.chk_auto_apply_live.setVisible(not offline)
 
     set_state = setState
 

@@ -805,6 +805,9 @@ class ChannelGroupBar(LiveFrameConsumerMixin, QToolBar):
             if hasattr(self.state, "onFollowLiveChanged"):
                 self._state_connections.append((self.state.onFollowLiveChanged, self._sync_follow_events_checkbox))
                 self.state.onFollowLiveChanged.connect(self._sync_follow_events_checkbox)
+            if hasattr(self.state, "onOfflineModeChanged"):
+                self._state_connections.append((self.state.onOfflineModeChanged, self._on_offline_mode_changed))
+                self.state.onOfflineModeChanged.connect(self._on_offline_mode_changed)
             if hasattr(self.state, "onStimNoChange"):
                 self._state_connections.append((self.state.onStimNoChange, self._sync_follow_events_checkbox))
                 self.state.onStimNoChange.connect(self._sync_follow_events_checkbox)
@@ -814,6 +817,7 @@ class ChannelGroupBar(LiveFrameConsumerMixin, QToolBar):
                     lambda stimno: self._on_new_sweep(stimno),
                 )
         self.refresh_all()
+        self._update_offline_mode_ui()
 
     def _build_group_menu(self):
         menu = QMenu(self)
@@ -856,6 +860,22 @@ class ChannelGroupBar(LiveFrameConsumerMixin, QToolBar):
         self._block_updates = False
         self.bindingChanged.emit()
 
+    def _on_offline_mode_changed(self, *args):
+        self._update_offline_mode_ui()
+        self.refresh_channels()
+
+    def _update_offline_mode_ui(self, *args):
+        offline = (
+            bool(getattr(self.state, "offline_mode", False))
+            if self.state is not None
+            else False
+        )
+        show_live = not offline
+        if hasattr(self, "act_follow_events") and self.act_follow_events is not None:
+            self.act_follow_events.setVisible(show_live)
+        if hasattr(self, "chk_follow_events") and self.chk_follow_events is not None:
+            self.chk_follow_events.setVisible(show_live)
+
     def refresh_units(self):
         curr_data = self.combo_unit.currentData()
         with QSignalBlocker(self.combo_unit):
@@ -890,7 +910,10 @@ class ChannelGroupBar(LiveFrameConsumerMixin, QToolBar):
             self.combo_channel.addItem("Auto (Active Channel)", userData=(self.MODE_FOLLOW_GLOBAL, None))
             self.combo_channel.addItem("Unit Assigned Channels", userData=(self.MODE_FOLLOW_UNIT, None))
             self.combo_channel.addItem("Unit Detected Channels", userData=(self.MODE_UNIT_DETECTED, None))
-            self.combo_channel.addItem("Auto (Live Stream Input)", userData=(self.MODE_FOLLOW_LIVE, None))
+            is_offline = bool(getattr(self.state, "offline_mode", False)) if self.state is not None else False
+            curr_is_live = isinstance(curr_data, (tuple, list)) and len(curr_data) == 2 and curr_data[0] == self.MODE_FOLLOW_LIVE
+            if not is_offline or curr_is_live:
+                self.combo_channel.addItem("Auto (Live Stream Input)", userData=(self.MODE_FOLLOW_LIVE, None))
 
             # 2. Predefined / Saved Channel Groups & Shared Sets
             if self.state:

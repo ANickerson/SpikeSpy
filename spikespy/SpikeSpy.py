@@ -1203,6 +1203,51 @@ class MdiView(QMainWindow):
             self.settings_file.setValue("hide_view_top_bars", hide)
         self.apply_top_bars_visibility_all(hide)
 
+    def set_offline_mode(self, offline: bool):
+        """Switch between Offline Mode (hides live streaming UI) and Live Mode."""
+        offline = bool(offline)
+        state = getattr(self, "state", None)
+        if offline and state is not None and bool(getattr(state, "is_streaming", False)):
+            dock = getattr(self, "_open_ephys_live_dock", None)
+            live_view = None
+            if dock is not None:
+                try:
+                    w = dock.widget()
+                    if isinstance(w, OpenEphysLiveView):
+                        live_view = w
+                except RuntimeError:
+                    live_view = None
+            if live_view is not None and hasattr(live_view, "stop_stream"):
+                live_view.stop_stream()
+            elif hasattr(state, "stop_live_session"):
+                state.stop_live_session()
+        if state is not None and hasattr(state, "set_offline_mode"):
+            state.set_offline_mode(offline)
+        self._on_offline_mode_changed(offline)
+
+    def _on_offline_mode_changed(self, offline: bool):
+        offline = bool(offline)
+        if hasattr(self, "act_offline_mode") and self.act_offline_mode.isChecked() != offline:
+            self.act_offline_mode.blockSignals(True)
+            self.act_offline_mode.setChecked(offline)
+            self.act_offline_mode.blockSignals(False)
+        if hasattr(self, "btn_offline_mode"):
+            self.btn_offline_mode.blockSignals(True)
+            self.btn_offline_mode.setChecked(offline)
+            if offline:
+                self.btn_offline_mode.setText("📂 Offline Mode")
+                self.btn_offline_mode.setStyleSheet(
+                    "background: #e2e8f0; color: #1e293b; border: 1px solid #94a3b8; "
+                    "border-radius: 6px; padding: 2px 8px; font-weight: bold;"
+                )
+            else:
+                self.btn_offline_mode.setText("📡 Live Mode")
+                self.btn_offline_mode.setStyleSheet("")
+            self.btn_offline_mode.blockSignals(False)
+        if hasattr(self, "settings_file"):
+            self.settings_file.setValue("offline_mode", offline)
+        self._update_live_cockpit_bar()
+
     def apply_top_bars_visibility_all(self, hide: bool):
         if not hasattr(self, "dock_manager") or self.dock_manager is None:
             return
@@ -1310,6 +1355,8 @@ class MdiView(QMainWindow):
             self.newWindow("SpikeGroupTable", pos=QtAds.BottomDockWidgetArea)
 
         elif "Live Search Layout" in layout_clean:
+            if self.state is not None and hasattr(self.state, "set_offline_mode"):
+                self.state.set_offline_mode(False)
             mt_key = "MultiTrace (PyQtGraph)" if _has_pg and "MultiTrace (PyQtGraph)" in self.window_options else "MultiTrace"
             st_key = "SingleTrace (PyQtGraph)" if _has_pg and "SingleTrace (PyQtGraph)" in self.window_options else "SingleTraceView"
             self.newWindow("OpenEphysLive", pos=QtAds.LeftDockWidgetArea)
@@ -1320,6 +1367,8 @@ class MdiView(QMainWindow):
                 self.state.set_auto_scan_live(True)
 
         elif "Live Tracking Layout" in layout_clean:
+            if self.state is not None and hasattr(self.state, "set_offline_mode"):
+                self.state.set_offline_mode(False)
             mt_key = "MultiTrace (PyQtGraph)" if _has_pg and "MultiTrace (PyQtGraph)" in self.window_options else "MultiTrace"
             st_key = "SingleTrace (PyQtGraph)" if _has_pg and "SingleTrace (PyQtGraph)" in self.window_options else "SingleTraceView"
             uv_key = "UnitView (PyQtGraph)" if _has_pg and "UnitView (PyQtGraph)" in self.window_options else "UnitView"
@@ -1394,10 +1443,20 @@ class MdiView(QMainWindow):
 
         if hasattr(self.state, "onHideViewTopBarsChanged"):
             self.state.onHideViewTopBarsChanged.connect(self._on_hide_top_bars_changed)
+        if hasattr(self.state, "onOfflineModeChanged"):
+            self.state.onOfflineModeChanged.connect(self._on_offline_mode_changed)
 
         saved_hide_top_bars = self.settings_file.value("hide_view_top_bars", False, type=bool)
         if self.state is not None and saved_hide_top_bars:
             self.state.set_hide_view_top_bars(True)
+
+        saved_offline_mode = self.settings_file.value("offline_mode", False, type=bool)
+        if (
+            self.state is not None
+            and saved_offline_mode
+            and not bool(getattr(self.state, "is_streaming", False))
+        ):
+            self.state.set_offline_mode(True)
 
         app = QApplication.instance()
         if app is not None:
@@ -1495,44 +1554,56 @@ class MdiView(QMainWindow):
         self._rebuild_layouts_menu()
         self.toolbar.addWidget(self.btn_layouts)
 
-        # 4. Live Cockpit Telemetry & Transport Bar
+        # 4. Mode Switcher & Live Cockpit Telemetry / Transport Bar
         self.toolbar.addSeparator()
+
+        self.btn_offline_mode = QPushButton("📡 Live Mode", self)
+        self.btn_offline_mode.setCheckable(True)
+        self.btn_offline_mode.setChecked(bool(getattr(self.state, "offline_mode", False)))
+        self.btn_offline_mode.setToolTip(
+            "Switch between Offline Mode (hides live streaming UI) and Live Mode"
+        )
+        self.btn_offline_mode.clicked.connect(lambda checked=False: self.set_offline_mode(checked))
+        self._act_offline_mode_btn = self.toolbar.addWidget(self.btn_offline_mode)
 
         self.btn_cockpit_stream = QPushButton("▶ Live", self)
         self.btn_cockpit_stream.setToolTip("Start or stop the Open Ephys live stream")
         self.btn_cockpit_stream.clicked.connect(lambda _checked=False: self._on_cockpit_stream_clicked())
-        self.toolbar.addWidget(self.btn_cockpit_stream)
+        self._act_cockpit_stream = self.toolbar.addWidget(self.btn_cockpit_stream)
 
         self.btn_cockpit_oe_record = QPushButton("● Rec OE", self)
         self.btn_cockpit_oe_record.setToolTip("Toggle Open Ephys GUI recording (RECORD / IDLE)")
         self.btn_cockpit_oe_record.clicked.connect(lambda _checked=False: self._on_cockpit_oe_record_clicked())
-        self.toolbar.addWidget(self.btn_cockpit_oe_record)
+        self._act_cockpit_oe_record = self.toolbar.addWidget(self.btn_cockpit_oe_record)
 
         self.lbl_live_status_pill = QLabel("○ Offline", self)
         self.lbl_live_status_pill.setToolTip("Live acquisition status and current sweep index")
-        self.toolbar.addWidget(self.lbl_live_status_pill)
+        self._act_live_status_pill = self.toolbar.addWidget(self.lbl_live_status_pill)
 
         self.lbl_live_telemetry = QLabel("", self)
         self.lbl_live_telemetry.setToolTip("Live session elapsed time, stimulation frequency, stream health, and drop count")
         self.lbl_live_telemetry.setVisible(False)
-        self.toolbar.addWidget(self.lbl_live_telemetry)
+        self._act_live_telemetry = self.toolbar.addWidget(self.lbl_live_telemetry)
+        self._act_live_telemetry.setVisible(False)
 
         self.lbl_stim_watchdog = QLabel("", self)
         self.lbl_stim_watchdog.setToolTip("Live stimulus frequency / ISI watchdog")
         self.lbl_stim_watchdog.setVisible(False)
-        self.toolbar.addWidget(self.lbl_stim_watchdog)
+        self._act_stim_watchdog = self.toolbar.addWidget(self.lbl_stim_watchdog)
+        self._act_stim_watchdog.setVisible(False)
 
         self.lbl_electrode_diag = QLabel("", self)
         self.lbl_electrode_diag.setToolTip("Live electrode noise floor, clipping, and 50/60 Hz hum diagnostics")
         self.lbl_electrode_diag.setVisible(False)
-        self.toolbar.addWidget(self.lbl_electrode_diag)
+        self._act_electrode_diag = self.toolbar.addWidget(self.lbl_electrode_diag)
+        self._act_electrode_diag.setVisible(False)
 
         self.btn_follow_live_pill = QPushButton("📡 Follow Live", self)
         self.btn_follow_live_pill.setCheckable(True)
         self.btn_follow_live_pill.setChecked(bool(getattr(self.state, "follow_live", True)))
         self.btn_follow_live_pill.setToolTip("Toggle automatic following of incoming live sweeps (Space / Ctrl+L)")
         self.btn_follow_live_pill.clicked.connect(lambda _checked=False: self._toggle_follow_live())
-        self.toolbar.addWidget(self.btn_follow_live_pill)
+        self._act_follow_live_pill = self.toolbar.addWidget(self.btn_follow_live_pill)
 
         self._protocol_phase_actions: Dict[str, Dict[str, Any]] = (
             self._load_protocol_phase_actions()
@@ -1799,6 +1870,13 @@ class MdiView(QMainWindow):
         self.act_close_all_windows.triggered.connect(lambda _checked=False: self.clear_dock_area())
         view_menu.addAction(self.act_close_all_windows)
         view_menu.addSeparator()
+        self.act_offline_mode = QAction("Offline Mode", self, checkable=True)
+        self.act_offline_mode.setChecked(bool(getattr(self.state, "offline_mode", False)))
+        self.act_offline_mode.setToolTip(
+            "Switch to Offline Mode to hide live streaming controls, paused/history banners, and other online-only UI."
+        )
+        self.act_offline_mode.triggered.connect(lambda checked: self.set_offline_mode(checked))
+        view_menu.addAction(self.act_offline_mode)
         self.act_hide_top_bars = QAction("Remove View Top Bars", self, checkable=True)
         self.act_hide_top_bars.setChecked(getattr(self.state, "hide_view_top_bars", False))
         self.act_hide_top_bars.setToolTip(
@@ -2340,6 +2418,8 @@ class MdiView(QMainWindow):
     def _toggle_follow_live(self):
         state = self._active_viewer_state()
         if state is not None:
+            if bool(getattr(state, "offline_mode", False)):
+                return False
             state.set_follow_live(not bool(getattr(state, "follow_live", True)))
             self._update_live_cockpit_bar()
             return True
@@ -2349,8 +2429,10 @@ class MdiView(QMainWindow):
         state = self._active_viewer_state()
         if state is None:
             return
-        is_live = bool(getattr(state, "is_streaming", False)) or (
-            hasattr(state, "has_live_session") and bool(state.has_live_session())
+        is_offline = bool(getattr(state, "offline_mode", False))
+        is_live = (not is_offline) and (
+            bool(getattr(state, "is_streaming", False))
+            or (hasattr(state, "has_live_session") and bool(state.has_live_session()))
         )
         if is_live:
             self._toggle_follow_live()
@@ -2361,7 +2443,11 @@ class MdiView(QMainWindow):
         s = self._active_viewer_state()
         if s is None:
             return
-        if getattr(s, "is_streaming", False) and getattr(s, "follow_live", True):
+        if (
+            not bool(getattr(s, "offline_mode", False))
+            and getattr(s, "is_streaming", False)
+            and getattr(s, "follow_live", True)
+        ):
             sb = self.statusBar()
             if sb is not None:
                 sb.showMessage("Pause Follow Live (Space) to delete spikes", 3000)
@@ -2542,11 +2628,76 @@ class MdiView(QMainWindow):
         if not hasattr(self, "lbl_live_status_pill") or not hasattr(self, "btn_follow_live_pill"):
             return
         state = self.state
+        offline_mode = bool(getattr(state, "offline_mode", False)) if state is not None else False
         is_streaming = bool(getattr(state, "is_streaming", False)) if state is not None else False
         follow_live = bool(getattr(state, "follow_live", True)) if state is not None else True
         ev_sig = getattr(state, "event_signal", None) if state is not None else None
         n_sweeps = len(ev_sig) if ev_sig is not None else 0
         stimno = int(getattr(state, "stimno", 0) or 0) if state is not None else 0
+
+        if hasattr(self, "btn_offline_mode"):
+            self.btn_offline_mode.blockSignals(True)
+            self.btn_offline_mode.setChecked(offline_mode)
+            if offline_mode:
+                self.btn_offline_mode.setText("📁 Offline Mode")
+                self.btn_offline_mode.setToolTip(
+                    "Offline Mode active (live streaming controls hidden). Click to switch to Live Mode."
+                )
+                self.btn_offline_mode.setStyleSheet(
+                    "background: #e2e8f0; color: #1e293b; border: 1px solid #94a3b8; "
+                    "border-radius: 6px; padding: 2px 8px; font-weight: bold;"
+                )
+            else:
+                self.btn_offline_mode.setText("📡 Live Mode")
+                self.btn_offline_mode.setToolTip(
+                    "Live Mode active. Click to switch to Offline Mode and hide live streaming UI."
+                )
+                self.btn_offline_mode.setStyleSheet(
+                    "background: #f0fdf4; color: #166534; border: 1px solid #86efac; "
+                    "border-radius: 6px; padding: 2px 8px; font-weight: bold;"
+                )
+            self.btn_offline_mode.blockSignals(False)
+
+        if offline_mode:
+            for attr_name in (
+                "_act_cockpit_stream",
+                "_act_cockpit_oe_record",
+                "_act_live_status_pill",
+                "_act_live_telemetry",
+                "_act_stim_watchdog",
+                "_act_electrode_diag",
+                "_act_follow_live_pill",
+                "btn_cockpit_stream",
+                "btn_cockpit_oe_record",
+                "lbl_live_status_pill",
+                "lbl_live_telemetry",
+                "lbl_stim_watchdog",
+                "lbl_electrode_diag",
+                "btn_follow_live_pill",
+            ):
+                obj = getattr(self, attr_name, None)
+                if obj is not None:
+                    obj.setVisible(False)
+            timer = getattr(self, "_live_cockpit_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+            self._live_checkpoint_tick_count = 0
+            self._update_live_ux_strip()
+            return
+
+        for attr_name in (
+            "_act_cockpit_stream",
+            "_act_cockpit_oe_record",
+            "_act_live_status_pill",
+            "_act_follow_live_pill",
+            "btn_cockpit_stream",
+            "btn_cockpit_oe_record",
+            "lbl_live_status_pill",
+            "btn_follow_live_pill",
+        ):
+            obj = getattr(self, attr_name, None)
+            if obj is not None:
+                obj.setVisible(True)
 
         if not is_streaming and n_sweeps == 0:
             self.lbl_live_status_pill.setText("○ Offline | Sweep #0")
@@ -2652,9 +2803,13 @@ class MdiView(QMainWindow):
                         "border-radius: 8px; padding: 2px 8px; font-size: 11px;"
                     )
                 self.lbl_live_telemetry.setVisible(True)
+                if hasattr(self, "_act_live_telemetry"):
+                    self._act_live_telemetry.setVisible(True)
             else:
                 self.lbl_live_telemetry.setText("")
                 self.lbl_live_telemetry.setVisible(False)
+                if hasattr(self, "_act_live_telemetry"):
+                    self._act_live_telemetry.setVisible(False)
 
         timer = getattr(self, "_live_cockpit_timer", None)
         if timer is not None:
@@ -2697,6 +2852,7 @@ class MdiView(QMainWindow):
         state = getattr(self, "state", None)
         if state is None:
             return
+        offline_mode = bool(getattr(state, "offline_mode", False))
         is_streaming = bool(getattr(state, "is_streaming", False))
         has_live = (
             hasattr(state, "has_live_session") and bool(state.has_live_session())
@@ -2706,7 +2862,7 @@ class MdiView(QMainWindow):
         n_sweeps = len(ev) if ev is not None else 0
 
         # 1. Global Live Paused / Jump-to-Live Banner
-        show_paused = is_streaming and not follow_live
+        show_paused = (not offline_mode) and is_streaming and not follow_live
         if hasattr(self, "global_live_paused_bar"):
             if show_paused:
                 behind = (
@@ -2782,7 +2938,7 @@ class MdiView(QMainWindow):
                     n_sweeps,
                     fs_hz,
                 )
-                if (is_streaming or has_live) and n_sweeps > 0
+                if (not offline_mode) and (is_streaming or has_live) and n_sweeps > 0
                 else []
             )
             show_health = len(health_list) > 0
@@ -2827,7 +2983,8 @@ class MdiView(QMainWindow):
 
         # 4. Stimulus Watchdog Pill
         if hasattr(self, "lbl_stim_watchdog"):
-            if (is_streaming or has_live) and ev is not None and n_sweeps > 0:
+            show_watchdog = False
+            if (not offline_mode) and (is_streaming or has_live) and ev is not None and n_sweeps > 0:
                 times_s = getattr(ev, "times", None)
                 if times_s is not None:
                     now_s = None
@@ -2855,15 +3012,15 @@ class MdiView(QMainWindow):
                             "background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; "
                             "border-radius: 8px; padding: 2px 7px; font-size: 11px;"
                         )
-                    self.lbl_stim_watchdog.setVisible(True)
-                else:
-                    self.lbl_stim_watchdog.setVisible(False)
-            else:
-                self.lbl_stim_watchdog.setVisible(False)
+                    show_watchdog = True
+            self.lbl_stim_watchdog.setVisible(show_watchdog)
+            if hasattr(self, "_act_stim_watchdog"):
+                self._act_stim_watchdog.setVisible(show_watchdog)
 
         # 5. Live Electrode Signal Diagnostics Pill
         if hasattr(self, "lbl_electrode_diag"):
-            if (is_streaming or has_live) and n_sweeps > 0:
+            show_diag = False
+            if (not offline_mode) and (is_streaming or has_live) and n_sweeps > 0:
                 chans = (
                     state._candidate_scan_channels()
                     if hasattr(state, "_candidate_scan_channels")
@@ -2911,11 +3068,10 @@ class MdiView(QMainWindow):
                     self.lbl_electrode_diag.setToolTip(
                         "\n".join(d.summary for d in diags)
                     )
-                    self.lbl_electrode_diag.setVisible(True)
-                else:
-                    self.lbl_electrode_diag.setVisible(False)
-            else:
-                self.lbl_electrode_diag.setVisible(False)
+                    show_diag = True
+            self.lbl_electrode_diag.setVisible(show_diag)
+            if hasattr(self, "_act_electrode_diag"):
+                self._act_electrode_diag.setVisible(show_diag)
 
     def export_csv(self):
         save_filename = QFileDialog.getSaveFileName(self, "Export")[0]

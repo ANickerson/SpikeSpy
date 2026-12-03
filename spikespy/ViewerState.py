@@ -723,6 +723,7 @@ class ViewerState(QObject):
     onChannelGroupsChanged = Signal()
     onSharedChannelSetChanged = Signal(str)
     onHideViewTopBarsChanged = Signal(bool)
+    onOfflineModeChanged = Signal(bool)
     onFollowLiveChanged = Signal(bool)
     onFollowLiveEventsChanged = Signal(bool)
     onCandidatesChanged = Signal()
@@ -815,6 +816,7 @@ class ViewerState(QObject):
         self.auto_track_enabled: bool = False
         self.auto_switch_unit_channel: bool = False
         self.hide_view_top_bars: bool = False
+        self.offline_mode: bool = False
         self._live_erp_buffer: Optional[LiveERPBuffer] = None
         # Store live sweeps in memory-mapped temp files instead of RAM
         self.live_disk_cache: bool = True
@@ -1778,6 +1780,27 @@ class ViewerState(QObject):
     def get_hide_view_top_bars(self) -> bool:
         return getattr(self, "hide_view_top_bars", False)
 
+    def set_offline_mode(self, offline: bool):
+        offline = bool(offline)
+        if getattr(self, "offline_mode", False) != offline:
+            self.offline_mode = offline
+            if offline:
+                self._follow_live_paused_count = None
+                if getattr(self, "auto_scan_live", False):
+                    if hasattr(self, "set_auto_scan_live"):
+                        self.set_auto_scan_live(False)
+                    else:
+                        self.auto_scan_live = False
+                if getattr(self, "is_streaming", False):
+                    self.stop_live_session()
+            self.onOfflineModeChanged.emit(self.offline_mode)
+
+    def get_offline_mode(self) -> bool:
+        return bool(getattr(self, "offline_mode", False))
+
+    def is_offline_mode(self) -> bool:
+        return self.get_offline_mode()
+
     def get_multichannel_erp(
         self, channel_names: List[str] = None, combine_mode: str = "mean"
     ) -> Optional[np.ndarray]:
@@ -1986,26 +2009,35 @@ class ViewerState(QObject):
             ):  # if latency is -1, we want to find the previous spike and use that as the latency
                 prv_lat = np.nan
                 for attempts in range(3):
-                    prev_event_time = self.event_signal.times[stimno - 1 - attempts]
+                    prev_idx = stimno - 1 - attempts
+                    if prev_idx < 0:
+                        break
+                    prev_event_time = self.event_signal.times[prev_idx]
                     prv_lat = sg.get_latencies(
                         np.array([prev_event_time]) * prev_event_time.units
                     )[0].rescale("s")
-                    if prv_lat != np.nan:
+                    if not np.isnan(prv_lat):
                         latency = int(
                             (prv_lat * sr_val).magnitude if hasattr(prv_lat, "magnitude") else (prv_lat * sr_val)
                         ) + pre_samples
                         break
+                if latency < 0:
+                    return
             elif (
                 latency == -2
             ):  # if latency is -2, we want to find the next spike and use that as the latency
+                if stimno + 1 >= len(self.event_signal.times):
+                    return
                 next_event_time = self.event_signal.times[stimno + 1]
                 next_lat = sg.get_latencies(
                     np.array([next_event_time]) * next_event_time.units
                 )[0].rescale("s")
-                if next_lat != np.nan:
+                if not np.isnan(next_lat):
                     latency = int(
                         (next_lat * sr_val).magnitude if hasattr(next_lat, "magnitude") else (next_lat * sr_val)
                     ) + pre_samples
+                if latency < 0:
+                    return
 
             sg.idx_arr[stimno] = (
                 latency,
@@ -2769,7 +2801,11 @@ class ViewerState(QObject):
     @Slot(int)
     def setStimNo(self, stimno: int, user_set: bool = True):
         # If the user manually sets (e.g. with arrow keys), stop tracing the event
-        if user_set and getattr(self, "follow_live", False):
+        if (
+            user_set
+            and getattr(self, "follow_live", False)
+            and not getattr(self, "offline_mode", False)
+        ):
             self.follow_live = False
             self._follow_live_paused_count = (
                 len(self.event_signal) if self.event_signal is not None else 0
@@ -3293,7 +3329,11 @@ class ViewerState(QObject):
             else None
         )
         if candidate is not None:
-            if getattr(self, "is_streaming", False) and getattr(self, "follow_live", False):
+            if (
+                getattr(self, "is_streaming", False)
+                and getattr(self, "follow_live", False)
+                and not getattr(self, "offline_mode", False)
+            ):
                 self.set_follow_live(False)
             target_ch = str(getattr(candidate, "channel", "") or "")
             cur_ch = getattr(self.analog_signal, "name", "") or ""
@@ -4863,6 +4903,7 @@ class ViewerState(QObject):
         """
         if not self.has_live_session():
             return
+        self.set_offline_mode(False)
         self.is_streaming = True
         if self._live_session_started_mono is None:
             self._live_session_started_mono = time.monotonic()
@@ -5021,6 +5062,7 @@ class ViewerState(QObject):
         self.cur_spike_group = 0
         self.stimno = 0
         self._last_live_emitted_stimno = None
+        self.set_offline_mode(False)
         self.is_streaming = True
         self.sampling_rate = int(sampling_rate)
         self.window_size = (window_size_ms / 1000.0) * pq.s

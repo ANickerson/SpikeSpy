@@ -1517,6 +1517,23 @@ class ViewSettingsPanel(QWidget):
         if hasattr(self.state, "onStreamStateChanged"):
             self._state_connections.append((self.state.onStreamStateChanged, self._sync_streaming_controls_from_state))
             self.state.onStreamStateChanged.connect(self._sync_streaming_controls_from_state)
+        if hasattr(self.state, "onOfflineModeChanged"):
+            self._state_connections.append((self.state.onOfflineModeChanged, self._update_offline_mode_ui))
+            self.state.onOfflineModeChanged.connect(self._update_offline_mode_ui)
+        self._update_offline_mode_ui()
+
+    def _update_offline_mode_ui(self, *args):
+        offline = bool(getattr(self.state, "offline_mode", False)) if self.state is not None else False
+        show_live = not offline
+        if hasattr(self, "chk_follow_events"):
+            self.chk_follow_events.setVisible(show_live)
+        if hasattr(self, "btn_page_stream"):
+            self.btn_page_stream.setVisible(show_live)
+        if offline and getattr(self, "_current_page", None) == "stream" and not getattr(self, "_locked_page", None):
+            if hasattr(self, "set_page"):
+                self.set_page("view")
+        if hasattr(self, "combo_channel"):
+            self._refresh_channel_combo()
 
     def _find_parent_container(self, view: Optional[QWidget]) -> Optional[Any]:
         if view is None:
@@ -1644,7 +1661,10 @@ class ViewSettingsPanel(QWidget):
             self.combo_channel.addItem("Auto (Active Channel)", userData=(ChannelGroupBar.MODE_FOLLOW_GLOBAL, None))
             self.combo_channel.addItem("Unit Assigned Channels", userData=(ChannelGroupBar.MODE_FOLLOW_UNIT, None))
             self.combo_channel.addItem("Unit Detected Channels", userData=(ChannelGroupBar.MODE_UNIT_DETECTED, None))
-            self.combo_channel.addItem("Auto (Live Stream Input)", userData=(ChannelGroupBar.MODE_FOLLOW_LIVE, None))
+            is_offline = bool(getattr(self.state, "offline_mode", False)) if self.state is not None else False
+            curr_is_live = isinstance(curr_data, (tuple, list)) and len(curr_data) == 2 and curr_data[0] == ChannelGroupBar.MODE_FOLLOW_LIVE
+            if not is_offline or curr_is_live:
+                self.combo_channel.addItem("Auto (Live Stream Input)", userData=(ChannelGroupBar.MODE_FOLLOW_LIVE, None))
 
             if self.state:
                 all_groups = self.state.get_all_channel_groups() if hasattr(self.state, "get_all_channel_groups") else {}
@@ -1858,6 +1878,8 @@ class ViewSettingsPanel(QWidget):
 
     def toggle_follow_live_events(self):
         """Toggles following live new events."""
+        if self.state is not None and bool(getattr(self.state, "offline_mode", False)):
+            return
         self.set_follow_live_events(not self.is_following_live_events())
 
     def _on_follow_events_toggled(self, checked: bool):
