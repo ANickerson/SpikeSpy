@@ -27,7 +27,8 @@ def sidebar_state():
     seg.analogsignals.append(sig)
     seg.events.append(ev)
     state = ViewerState()
-    state.set_data(analog_signal=sig, event_signal=ev, segment=seg)
+    state.segment = seg
+    state.set_data(analog_signal=sig, event_signal=ev)
     return state
 
 

@@ -114,6 +114,8 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
         self.dock_manager = QtAds.CDockManager(self)
         self.dock_manager.dockAreaCreated.connect(self._on_dock_area_created)
         self.dock_manager.focusedDockWidgetChanged.connect(self._on_focused_dock_widget_changed)
+        self.dock_manager.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.dock_manager.customContextMenuRequested.connect(self._on_dock_context_menu)
 
         # 2. Top Channel Group Bar
         self.channel_bar = ChannelGroupBar(parent=self, state=state)
@@ -187,38 +189,67 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
 
         return _SplitterCompat()
 
-    def _build_add_menu(self):
-        menu = QMenu(self.btn_add_subview)
-
+    def populate_add_view_menu(self, menu: QMenu):
+        """Populate a QMenu with all available sub-view creation actions."""
         # Trace & Heatmaps
         m_traces = menu.addMenu("Traces & Heatmaps")
-        m_traces.addAction("MultiTrace (Matplotlib)", lambda: self.add_view_by_key("MultiTrace"))
         m_traces.addAction("MultiTrace (PyQtGraph)", lambda: self.add_view_by_key("MultiTracePG"))
-        m_traces.addAction("SingleTrace (Matplotlib)", lambda: self.add_view_by_key("SingleTraceView"))
         m_traces.addAction("SingleTrace (PyQtGraph)", lambda: self.add_view_by_key("SingleTracePG"))
-        m_traces.addAction("MultiTraceFixed (Matplotlib)", lambda: self.add_view_by_key("MultiTraceFixedView"))
         m_traces.addAction("MultiTraceFixed (PyQtGraph)", lambda: self.add_view_by_key("MultiTraceFixedPG"))
 
         # Unit Analysis
         m_units = menu.addMenu("Unit Analysis")
-        m_units.addAction("UnitView (Matplotlib)", lambda: self.add_view_by_key("UnitView"))
         m_units.addAction("UnitView (PyQtGraph)", lambda: self.add_view_by_key("UnitPG"))
-        m_units.addAction("UnitFootprint (Matplotlib)", lambda: self.add_view_by_key("UnitFootprintView"))
         m_units.addAction("UnitFootprint (PyQtGraph)", lambda: self.add_view_by_key("UnitFootprintPG"))
+
+        # Legacy (Matplotlib)
+        menu.addSeparator()
+        m_legacy = menu.addMenu("Legacy")
+        m_legacy.addAction("MultiTrace (Matplotlib)", lambda: self.add_view_by_key("MultiTrace"))
+        m_legacy.addAction("SingleTrace (Matplotlib)", lambda: self.add_view_by_key("SingleTraceView"))
+        m_legacy.addAction("MultiTraceFixed (Matplotlib)", lambda: self.add_view_by_key("MultiTraceFixedView"))
+        m_legacy.addAction("UnitView (Matplotlib)", lambda: self.add_view_by_key("UnitView"))
+        m_legacy.addAction("UnitFootprint (Matplotlib)", lambda: self.add_view_by_key("UnitFootprintView"))
 
         # Nested Channel Group
         menu.addSeparator()
         menu.addAction("Nested Channel Group Container", lambda: self.add_view_by_key("ChannelGroupContainer"))
 
-        self.btn_add_subview.setMenu(menu)
-
-    def _build_layout_menu(self):
-        menu = QMenu(self.btn_layouts)
+    def populate_layout_menu(self, menu: QMenu):
+        """Populate a QMenu with container layout arrangement actions."""
         menu.addAction("Vertical Split (Stacked)", lambda: self.arrange_layout("vertical"))
         menu.addAction("Horizontal Split (Side by Side)", lambda: self.arrange_layout("horizontal"))
         menu.addAction("Grid (2x2)", lambda: self.arrange_layout("grid"))
         menu.addAction("Tabbed (All Tabs)", lambda: self.arrange_layout("tabbed"))
+
+    def _build_add_menu(self):
+        menu = QMenu(self.btn_add_subview)
+        self.populate_add_view_menu(menu)
+        self.btn_add_subview.setMenu(menu)
+
+    def _build_layout_menu(self):
+        menu = QMenu(self.btn_layouts)
+        self.populate_layout_menu(menu)
         self.btn_layouts.setMenu(menu)
+
+    def build_context_menu(self, parent: Optional[QWidget] = None) -> QMenu:
+        """Build a context menu for adding sub-views and arranging layout."""
+        menu = QMenu(parent or self)
+        m_add = menu.addMenu("+ Add Sub-View")
+        self.populate_add_view_menu(m_add)
+        m_layout = menu.addMenu("📐 Layout")
+        self.populate_layout_menu(m_layout)
+        menu.addAction("⬍ Horizontal / Vertical", self._toggle_orientation)
+        return menu
+
+    def _on_dock_context_menu(self, pos):
+        menu = self.build_context_menu(self.dock_manager)
+        menu.exec(self.dock_manager.mapToGlobal(pos))
+
+    def contextMenuEvent(self, event):
+        menu = self.build_context_menu(self)
+        menu.exec(event.globalPos())
+        event.accept()
 
     def _toggle_orientation(self):
         new_mode = "horizontal" if self._current_orientation == "vertical" else "vertical"

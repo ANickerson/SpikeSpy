@@ -14,6 +14,93 @@ import quantities as pq
 from .dsp.detectors import SpikeDetectorRegistry
 
 
+class AdaptiveTrackerState:
+    """Velocity-predicted, drift-adaptive search window for ADS/recovery tracking."""
+
+    def __init__(
+        self,
+        base_half_win: int,
+        *,
+        enabled: bool = True,
+        alpha: float = 0.45,
+        max_scale: float = 2.5,
+    ) -> None:
+        self.base_half_win = max(1, int(base_half_win))
+        self.enabled = bool(enabled)
+        self.alpha = float(alpha)
+        self.max_scale = max(1.0, float(max_scale))
+        self.velocity: float = 0.0
+        self._updates: int = 0
+
+    def reset(self) -> None:
+        self.velocity = 0.0
+        self._updates = 0
+
+    def predict(
+        self,
+        prev_sample: int,
+        misses: int,
+        n_samples: int,
+        min_sample: int = 0,
+        max_sample: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        # Require at least 2 observed steps before projecting velocity or
+        # widening the window so isolated noise peaks cannot chain together.
+        if not self.enabled or self._updates < 2:
+            return int(prev_sample), self.base_half_win
+
+        max_radius = max(
+            self.base_half_win, int(round(self.base_half_win * self.max_scale))
+        )
+        miss_n = max(0, int(misses))
+        # Predict next latency along smoothed drift velocity
+        step = self.velocity * (1.0 + 0.5 * miss_n)
+        max_step = float(max_radius)
+        if step > max_step:
+            step = max_step
+        elif step < -max_step:
+            step = -max_step
+
+        hi_bound = (
+            min(n_samples, int(max_sample)) - 1
+            if max_sample is not None
+            else n_samples - 1
+        )
+        hi_bound = max(int(min_sample), hi_bound)
+        expected = int(round(float(prev_sample) + step))
+        expected = max(int(min_sample), min(hi_bound, expected))
+
+        # Widen search radius proportionally to observed drift velocity
+        # (stationary tracks stay at base_half_win so they don't grab noise).
+        drift_margin = 0.75 * abs(self.velocity) * (1.0 + 0.5 * miss_n)
+        radius = max(
+            self.base_half_win,
+            min(max_radius, int(round(float(self.base_half_win) + drift_margin))),
+        )
+        return expected, radius
+
+    def update(
+        self, prev_sample: int, new_sample: int, sweeps_elapsed: int = 1
+    ) -> None:
+        if not self.enabled:
+            return
+        delta = float(new_sample - prev_sample) / float(max(1, int(sweeps_elapsed)))
+        limit = float(self.base_half_win) * self.max_scale
+        if delta > limit:
+            delta = limit
+        elif delta < -limit:
+            delta = -limit
+        if self._updates == 0:
+            self.velocity = delta
+        else:
+            self.velocity = self.alpha * delta + (1.0 - self.alpha) * self.velocity
+        self._updates += 1
+
+    def on_miss(self) -> None:
+        if self.enabled:
+            self.velocity *= 0.8
+
+
 def tracking_params(
     sg: Any,
     overrides: Optional[Dict[str, Any]] = None,
@@ -170,6 +257,10 @@ def track_range(
         algo = str(algorithm)
     max_skip = max(0, int(merged.get("max_skip", 1)))
     track_limit = max(0, int(merged.get("track_limit", 0)))
+    adaptive = bool(merged.get("adaptive_window", False))
+    base_win_ms = float(merged.get("window_ms", merged.get("window_size", 5.0)) or 5.0)
+    base_half_win = max(1, int(round((base_win_ms / 1000.0) * sr / 2.0)))
+    n_samples = int(arr.shape[1])
 
     anchors: Dict[int, int] = {}
     if existing:
@@ -199,9 +290,11 @@ def track_range(
         hi = min(next_anchor, end + 1)
         prev_sample = anchors[anchor_stim]
         misses = 0
+        adapt_state = AdaptiveTrackerState(base_half_win, enabled=adaptive)
 
         for stim in range(lo, hi):
             if stim in anchors:
+                adapt_state.update(prev_sample, anchors[stim], sweeps_elapsed=misses + 1)
                 prev_sample = anchors[stim]
                 misses = 0
                 continue
@@ -210,22 +303,30 @@ def track_range(
             if prev_sample is None:
                 break
 
+            expected, radius = adapt_state.predict(prev_sample, misses, n_samples)
+            step_params = merged
+            if adaptive and radius != base_half_win:
+                step_params = dict(merged)
+                step_params["window_ms"] = (2.0 * float(radius) / sr) * 1000.0
+
             hit = detect_sample(
                 sg,
                 arr[stim],
                 sr,
-                prev_sample,
-                params=merged,
+                expected,
+                params=step_params,
                 algorithm=algo,
                 template_matcher=template_matcher,
                 multi_channel_getter=multi_channel_getter,
             )
             if hit is not None:
                 detected[stim] = hit
+                adapt_state.update(prev_sample, hit, sweeps_elapsed=misses + 1)
                 prev_sample = hit
                 misses = 0
                 tracked_total += 1
             else:
+                adapt_state.on_miss()
                 misses += 1
                 if misses > max_skip:
                     break
@@ -279,20 +380,32 @@ def trace_bidirectional(
     merged = detector.merge_params(params)
     allowed_skips = max(0, int(max_skip))
     blank = max(0, int(min_sample))
+    adaptive = bool(merged.get("adaptive_window", False))
+    base_win_ms = float(merged.get("window_ms", merged.get("window_size", 5.0)) or 5.0)
+    base_half_win = max(1, int(round((base_win_ms / 1000.0) * sr / 2.0)))
+    n_samples = int(arr.shape[1])
 
     detected: Dict[int, int] = {seed_s: seed_idx}
 
     for direction in (1, -1):
         prev_sample = seed_idx
         misses = 0
+        adapt_state = AdaptiveTrackerState(base_half_win, enabled=adaptive)
         stim = seed_s + direction
         while 0 <= stim < n_stims:
+            expected, radius = adapt_state.predict(
+                prev_sample, misses, n_samples, min_sample=blank
+            )
+            step_params = merged
+            if adaptive and radius != base_half_win:
+                step_params = dict(merged)
+                step_params["window_ms"] = (2.0 * float(radius) / sr) * 1000.0
             try:
                 hit = detector.detect_sweep(
                     sweep_wf=arr[stim],
                     sampling_rate=sr,
-                    expected_idx=prev_sample,
-                    params=merged,
+                    expected_idx=expected,
+                    params=step_params,
                     template_matcher=template_matcher,
                     multi_channel_getter=multi_channel_getter,
                 )
@@ -301,9 +414,11 @@ def trace_bidirectional(
             if hit is not None and int(hit) >= blank:
                 hit_i = int(hit)
                 detected[stim] = hit_i
+                adapt_state.update(prev_sample, hit_i, sweeps_elapsed=misses + 1)
                 prev_sample = hit_i
                 misses = 0
             else:
+                adapt_state.on_miss()
                 misses += 1
                 if misses > allowed_skips:
                     break

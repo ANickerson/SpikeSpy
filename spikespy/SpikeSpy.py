@@ -1565,13 +1565,10 @@ class MdiView(QMainWindow):
         add_panel_menu = QMenu(self.btn_add_panel)
 
         menu_traces = add_panel_menu.addMenu("Trace & Heatmap Views")
-        menu_traces.addAction("MultiTrace (Matplotlib)", lambda: self.newWindow("MultiTrace"))
         if "MultiTrace (PyQtGraph)" in self.window_options:
             menu_traces.addAction("MultiTrace (PyQtGraph)", lambda: self.newWindow("MultiTrace (PyQtGraph)"))
-        menu_traces.addAction("MultiTraceFixedView (Matplotlib)", lambda: self.newWindow("MultiTraceFixedView"))
         if "MultiTraceFixed (PyQtGraph)" in self.window_options:
             menu_traces.addAction("MultiTraceFixed (PyQtGraph)", lambda: self.newWindow("MultiTraceFixed (PyQtGraph)"))
-        menu_traces.addAction("SingleTraceView (Matplotlib)", lambda: self.newWindow("SingleTraceView"))
         if "SingleTrace (PyQtGraph)" in self.window_options:
             menu_traces.addAction("SingleTrace (PyQtGraph)", lambda: self.newWindow("SingleTrace (PyQtGraph)"))
         menu_traces.addAction("TrackingView", lambda: self.newWindow("TrackingView"))
@@ -1580,10 +1577,8 @@ class MdiView(QMainWindow):
         menu_unit = add_panel_menu.addMenu("Unit Analysis")
         menu_unit.addAction("Active Unit Info & Tracking", lambda: self.open_or_show_active_unit_info())
         menu_unit.addAction("Spike Proposal Config", lambda: self.open_or_show_spike_proposal_config())
-        menu_unit.addAction("UnitView (Matplotlib)", lambda: self.newWindow("UnitView"))
         if "UnitView (PyQtGraph)" in self.window_options:
             menu_unit.addAction("UnitView (PyQtGraph)", lambda: self.newWindow("UnitView (PyQtGraph)"))
-        menu_unit.addAction("UnitFootprintView (Matplotlib)", lambda: self.newWindow("UnitFootprintView"))
         if "UnitFootprint (PyQtGraph)" in self.window_options:
             menu_unit.addAction("UnitFootprint (PyQtGraph)", lambda: self.newWindow("UnitFootprint (PyQtGraph)"))
 
@@ -1606,6 +1601,14 @@ class MdiView(QMainWindow):
         menu_tables.addAction("Events", lambda: self.newWindow("Events"))
         menu_tables.addAction("Data", lambda: self.newWindow("Data"))
         menu_tables.addAction("Recording Settings", lambda: self.open_or_show_neo_settings())
+
+        add_panel_menu.addSeparator()
+        menu_legacy = add_panel_menu.addMenu("Legacy")
+        menu_legacy.addAction("MultiTrace (Matplotlib)", lambda: self.newWindow("MultiTrace"))
+        menu_legacy.addAction("MultiTraceFixedView (Matplotlib)", lambda: self.newWindow("MultiTraceFixedView"))
+        menu_legacy.addAction("SingleTraceView (Matplotlib)", lambda: self.newWindow("SingleTraceView"))
+        menu_legacy.addAction("UnitView (Matplotlib)", lambda: self.newWindow("UnitView"))
+        menu_legacy.addAction("UnitFootprintView (Matplotlib)", lambda: self.newWindow("UnitFootprintView"))
 
         self.btn_add_panel.setMenu(add_panel_menu)
         self.toolbar.addWidget(self.btn_add_panel)

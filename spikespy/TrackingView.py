@@ -106,6 +106,12 @@ class TrackingView(QMainWindow):
         self.qsb_track_limit = qsb_track_limit
         layout.addRow(self.tr("Limit tracking"), qsb_track_limit)
 
+        self.qcb_adaptive_window = QCheckBox(self.tr("Adaptive Drift Window"), self)
+        self.qcb_adaptive_window.setToolTip(
+            "Predict latency drift velocity and widen the search window on rapid ADS/recovery or missed sweeps."
+        )
+        layout.addRow(self.qcb_adaptive_window)
+
         # Dynamic container for algorithm-specific DetectorParamSpec parameters
         self.extra_params_widget = QWidget(self)
         self.extra_params_layout = QFormLayout(self.extra_params_widget)
@@ -164,6 +170,7 @@ class TrackingView(QMainWindow):
         self.qsb_threshold.valueChanged.connect(self._on_params_changed)
         self.qsb_max_skip.valueChanged.connect(self._on_params_changed)
         self.qsb_track_limit.valueChanged.connect(self._on_params_changed)
+        self.qcb_adaptive_window.toggled.connect(self._on_params_changed)
         self.qcb_auto_track.toggled.connect(self._on_params_changed)
 
         self._sync_throttled = qsignal_throttle(self.sync_from_active_unit, 200, parent=self, weight="heavy")
@@ -359,6 +366,7 @@ class TrackingView(QMainWindow):
                 QSignalBlocker(self.qsb_threshold),
                 QSignalBlocker(self.qsb_max_skip),
                 QSignalBlocker(self.qsb_track_limit),
+                QSignalBlocker(self.qcb_adaptive_window),
                 QSignalBlocker(self.qcb_auto_track),
             ):
                 name = getattr(sg.event, "name", "") if (getattr(sg, "event", None) is not None and getattr(sg.event, "name", None)) else f"unit_{self.state.cur_spike_group}"
@@ -380,6 +388,9 @@ class TrackingView(QMainWindow):
                 self.qsb_threshold.setValue(float(getattr(sg, "tracking_threshold_mv", 0.01)))
                 self.qsb_max_skip.setValue(int(getattr(sg, "tracking_max_skips", 1)))
                 self.qsb_track_limit.setValue(int(getattr(sg, "track_limit", 0)))
+                self.qcb_adaptive_window.setChecked(
+                    bool((getattr(sg, "tracking_params", None) or {}).get("adaptive_window", False))
+                )
                 self.qcb_auto_track.setChecked(bool(getattr(sg, "auto_track", False)))
         finally:
             self._syncing = False
@@ -402,8 +413,10 @@ class TrackingView(QMainWindow):
         thresh_val = float(self.qsb_threshold.value())
         skip_val = int(self.qsb_max_skip.value())
         limit_val = int(self.qsb_track_limit.value())
+        adaptive_val = bool(self.qcb_adaptive_window.isChecked())
         track_val = bool(self.qcb_auto_track.isChecked())
         extra_params = self._read_extra_params()
+        extra_params["adaptive_window"] = adaptive_val
 
         self._updating_ui = True
         try:
@@ -447,8 +460,10 @@ class TrackingView(QMainWindow):
         thresh_val = float(self.qsb_threshold.value())
         skip_val = int(self.qsb_max_skip.value())
         limit_val = int(self.qsb_track_limit.value())
+        adaptive_val = bool(self.qcb_adaptive_window.isChecked())
         track_val = bool(self.qcb_auto_track.isChecked())
         extra_params = self._read_extra_params()
+        extra_params["adaptive_window"] = adaptive_val
         self._updating_ui = True
         try:
             for sg in self.state.spike_groups:
@@ -589,6 +604,7 @@ class TrackingView(QMainWindow):
             track_limit=self.qsb_track_limit.value(),
             algorithm=algo,
             params=extra_params,
+            adaptive_window=bool(self.qcb_adaptive_window.isChecked()),
         )
 
         self.state.updateUnit(

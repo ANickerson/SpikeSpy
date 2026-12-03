@@ -1161,6 +1161,36 @@ def export_units_npz(
     )
 
 
+class _PortableStrftimeDatetime(datetime):
+    """datetime subclass supporting Unix '%s' in strftime on Windows.
+
+    Workaround for neo's NixIO._write_segment calling
+    ``segment.rec_datetime.strftime("%s")``, which raises
+    ``ValueError: Invalid format string`` on Windows.
+    """
+
+    def strftime(self, fmt: str) -> str:
+        if fmt == "%s":
+            return str(int(self.timestamp()))
+        return super().strftime(fmt)
+
+
+def _make_nix_safe_datetime(dt):
+    if isinstance(dt, datetime) and not isinstance(dt, _PortableStrftimeDatetime):
+        return _PortableStrftimeDatetime(
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second,
+            dt.microsecond,
+            tzinfo=dt.tzinfo,
+            fold=dt.fold,
+        )
+    return dt
+
+
 def save_state_to_nix(
     filename: str,
     spike_groups,
@@ -1260,9 +1290,17 @@ def save_state_to_nix(
     ext = filename.split(".")[-1].lower()
     output_formats = {"h5": NixIO, "nwb": neo.NWBIO}
     export_class = output_formats.get(ext, NixIO)
+
+    if export_class is NixIO:
+        blk.rec_datetime = _make_nix_safe_datetime(blk.rec_datetime)
+        for seg in blk.segments:
+            seg.rec_datetime = _make_nix_safe_datetime(seg.rec_datetime)
+
     n = export_class(filename, mode="rw")
-    n.write_block(blk)
-    n.close()
+    try:
+        n.write_block(blk)
+    finally:
+        n.close()
 
 
 # Backward compatibility alias

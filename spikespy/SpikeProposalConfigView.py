@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -41,7 +42,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "min_rule_agreement": 1,
         "harmonize_across_channels": False,
         "detector_params": {},
-        "blank_ms": 1.0,
+        "blank_ms": 10.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 0.5,
         "min_peak_snr": 3.0,
         "tolerance_ms": 1.0,
@@ -63,6 +66,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": True,
         "tracking_window_ms": 4.0,
         "tracking_max_skips": 2,
+        "adaptive_tracking": True,
     },
     "ADS / Drift Tracking (C-Fibre)": {
         "algorithm": "zscore",
@@ -76,7 +80,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
             "use_mad": True,
             "min_distance_ms": 0.5,
         },
-        "blank_ms": 1.0,
+        "blank_ms": 10.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 0.5,
         "min_peak_snr": 3.25,
         "tolerance_ms": 1.25,
@@ -93,6 +99,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": True,
         "tracking_window_ms": 4.5,
         "tracking_max_skips": 3,
+        "adaptive_tracking": True,
     },
     "Sensitive (Low-SNR C-Fibre)": {
         "algorithm": "zscore",
@@ -106,7 +113,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
             "use_mad": True,
             "min_distance_ms": 0.5,
         },
-        "blank_ms": 1.0,
+        "blank_ms": 10.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 0.5,
         "min_peak_snr": 2.25,
         "tolerance_ms": 1.5,
@@ -123,6 +132,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": True,
         "tracking_window_ms": 5.0,
         "tracking_max_skips": 3,
+        "adaptive_tracking": True,
     },
     "Strict (High-SNR Fast Search)": {
         "algorithm": "zscore",
@@ -136,7 +146,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
             "use_mad": True,
             "min_distance_ms": 1.0,
         },
-        "blank_ms": 1.5,
+        "blank_ms": 8.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 1.0,
         "min_peak_snr": 4.5,
         "tolerance_ms": 0.75,
@@ -153,6 +165,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": False,
         "tracking_window_ms": 3.0,
         "tracking_max_skips": 1,
+        "adaptive_tracking": False,
     },
     "Wavelet Denoised Search": {
         "algorithm": "wavelet",
@@ -165,7 +178,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
             "wavelet": "sym7",
             "level": 5,
         },
-        "blank_ms": 1.0,
+        "blank_ms": 10.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 0.5,
         "min_peak_snr": 3.0,
         "tolerance_ms": 1.0,
@@ -177,6 +192,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": True,
         "tracking_window_ms": 4.0,
         "tracking_max_skips": 2,
+        "adaptive_tracking": True,
     },
     "Multi-Detector Ensemble (Z-Score + Wavelet)": {
         "algorithm": "zscore",
@@ -191,7 +207,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
             "use_mad": True,
             "min_distance_ms": 0.5,
         },
-        "blank_ms": 1.0,
+        "blank_ms": 10.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 0.5,
         "min_peak_snr": 3.0,
         "tolerance_ms": 1.2,
@@ -203,6 +221,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": True,
         "tracking_window_ms": 4.0,
         "tracking_max_skips": 2,
+        "adaptive_tracking": True,
     },
     "Peak + Template Harmonized": {
         "algorithm": "zscore",
@@ -231,7 +250,9 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "min_rule_agreement": 1,
         "harmonize_across_channels": False,
         "detector_params": {},
-        "blank_ms": 1.0,
+        "blank_ms": 10.0,
+        "end_blank_ms": 5.0,
+        "max_latency_ms": 0.0,
         "min_peak_distance_ms": 0.5,
         "min_peak_snr": 3.0,
         "tolerance_ms": 1.0,
@@ -243,6 +264,7 @@ PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_tracking": True,
         "tracking_window_ms": 4.0,
         "tracking_max_skips": 2,
+        "adaptive_tracking": True,
     },
 }
 
@@ -584,6 +606,23 @@ class SpikeProposalConfigView(QWidget):
         )
         step1_form.addRow("Artifact Blank:", self.spin_blank_ms)
 
+        self.spin_end_blank_ms = self._make_double_spin(
+            step1_w, 0.0, 100.0, 2, 0.5, " ms"
+        )
+        self.spin_end_blank_ms.setToolTip(
+            "Ignore the last N ms of each sweep to skip next-stimulus boundary artifacts"
+        )
+        step1_form.addRow("End Blank:", self.spin_end_blank_ms)
+
+        self.spin_max_latency_ms = self._make_double_spin(
+            step1_w, 0.0, 5000.0, 1, 10.0, " ms"
+        )
+        self.spin_max_latency_ms.setSpecialValueText("Auto (Full Sweep)")
+        self.spin_max_latency_ms.setToolTip(
+            "Maximum latency (ms) to search for spikes (0 = full sweep minus End Blank)"
+        )
+        step1_form.addRow("Max Latency:", self.spin_max_latency_ms)
+
         self.spin_min_peak_distance_ms = self._make_double_spin(
             step1_w, 0.1, 100.0, 2, 0.1, " ms"
         )
@@ -911,7 +950,47 @@ class SpikeProposalConfigView(QWidget):
         )
         self.spin_tracking_max_skips.valueChanged.connect(self._on_config_control_changed)
         track_form.addRow("Max Consecutive Skips:", self.spin_tracking_max_skips)
+
+        self.chk_adaptive_tracking = QCheckBox(
+            "Adaptive Drift Window (predict ADS/recovery velocity)",
+            self.tracking_params_row_widget,
+        )
+        self.chk_adaptive_tracking.setToolTip(
+            "Predict sweep-to-sweep latency drift velocity and widen the search window "
+            "during rapid slowing/recovery or missed sweeps"
+        )
+        self.chk_adaptive_tracking.toggled.connect(self._on_config_control_changed)
+        track_form.addRow(self.chk_adaptive_tracking)
         step2_layout.addWidget(self.tracking_params_row_widget)
+
+        self.chk_use_ads_discovery = QCheckBox(
+            "ADS Fibre-Model Discovery (match 2 Hz slowing & infer fibre type)",
+            step2_w,
+        )
+        self.chk_use_ads_discovery.setToolTip(
+            "Run an ADS-warped Hough search over candidate peaks to discover fibres "
+            "that slow during high-frequency stimulation (e.g., 2 Hz) and pre-fill fibre type"
+        )
+        self.chk_use_ads_discovery.toggled.connect(self._on_use_ads_discovery_toggled)
+        step2_layout.addWidget(self.chk_use_ads_discovery)
+
+        self.ads_lib_row_widget = QWidget(step2_w)
+        ads_lib_row = QHBoxLayout(self.ads_lib_row_widget)
+        ads_lib_row.setContentsMargins(18, 0, 0, 0)
+        ads_lib_row.setSpacing(4)
+        ads_lib_row.addWidget(QLabel("ADS Library JSON:", self.ads_lib_row_widget))
+        self.edit_ads_library_path = QLineEdit(self.ads_lib_row_widget)
+        self.edit_ads_library_path.setPlaceholderText("Built-in default prototypes")
+        self.edit_ads_library_path.setToolTip(
+            "Optional JSON library created by scripts/build_ads_library.py. "
+            "Leave blank to use built-in starter prototypes."
+        )
+        self.edit_ads_library_path.editingFinished.connect(self._on_config_control_changed)
+        ads_lib_row.addWidget(self.edit_ads_library_path, 1)
+        self.btn_browse_ads_library = QPushButton("Browse...", self.ads_lib_row_widget)
+        self.btn_browse_ads_library.clicked.connect(self._on_browse_ads_library)
+        ads_lib_row.addWidget(self.btn_browse_ads_library)
+        step2_layout.addWidget(self.ads_lib_row_widget)
 
         # Band & merge tolerances
         band_form = QFormLayout()
@@ -1073,6 +1152,8 @@ class SpikeProposalConfigView(QWidget):
 
         for spin in (
             self.spin_blank_ms,
+            self.spin_end_blank_ms,
+            self.spin_max_latency_ms,
             self.spin_tolerance_ms,
             self.spin_merge_tolerance_ms,
             self.spin_min_hits,
@@ -1432,6 +1513,14 @@ class SpikeProposalConfigView(QWidget):
 
             with QSignalBlocker(self.spin_blank_ms):
                 self.spin_blank_ms.setValue(float(cfg.blank_ms))
+            with QSignalBlocker(self.spin_end_blank_ms):
+                self.spin_end_blank_ms.setValue(
+                    float(getattr(cfg, "end_blank_ms", 5.0) or 0.0)
+                )
+            with QSignalBlocker(self.spin_max_latency_ms):
+                self.spin_max_latency_ms.setValue(
+                    float(getattr(cfg, "max_latency_ms", 0.0) or 0.0)
+                )
             with QSignalBlocker(self.spin_min_peak_snr):
                 self.spin_min_peak_snr.setValue(float(cfg.min_peak_snr))
             with QSignalBlocker(self.spin_min_peak_distance_ms):
@@ -1483,6 +1572,18 @@ class SpikeProposalConfigView(QWidget):
                 self.spin_tracking_max_skips.setValue(
                     max(0, int(getattr(cfg, "tracking_max_skips", 2)))
                 )
+            with QSignalBlocker(self.chk_adaptive_tracking):
+                self.chk_adaptive_tracking.setChecked(
+                    bool(getattr(cfg, "adaptive_tracking", True))
+                )
+            use_ads = bool(getattr(cfg, "use_ads_discovery", False))
+            with QSignalBlocker(self.chk_use_ads_discovery):
+                self.chk_use_ads_discovery.setChecked(use_ads)
+            with QSignalBlocker(self.edit_ads_library_path):
+                self.edit_ads_library_path.setText(
+                    str(getattr(cfg, "ads_library_path", "") or "")
+                )
+            self.ads_lib_row_widget.setEnabled(use_ads)
             self.tracking_params_row_widget.setEnabled(use_tracking)
 
             with QSignalBlocker(self.spin_min_rule_agreement):
@@ -2238,7 +2339,12 @@ class SpikeProposalConfigView(QWidget):
             "use_tracking": bool(self.chk_use_tracking.isChecked()),
             "tracking_window_ms": float(self.spin_tracking_window_ms.value()),
             "tracking_max_skips": int(self.spin_tracking_max_skips.value()),
+            "adaptive_tracking": bool(self.chk_adaptive_tracking.isChecked()),
+            "use_ads_discovery": bool(self.chk_use_ads_discovery.isChecked()),
+            "ads_library_path": str(self.edit_ads_library_path.text() or "").strip(),
             "blank_ms": float(self.spin_blank_ms.value()),
+            "end_blank_ms": float(self.spin_end_blank_ms.value()),
+            "max_latency_ms": float(self.spin_max_latency_ms.value()),
             "min_peak_snr": float(self.spin_min_peak_snr.value()),
             "min_peak_distance_ms": float(self.spin_min_peak_distance_ms.value()),
             "tolerance_ms": float(self.spin_tolerance_ms.value()),
@@ -2391,6 +2497,25 @@ class SpikeProposalConfigView(QWidget):
         if self._syncing:
             return
         self._push_config_to_state()
+
+    @Slot(bool)
+    def _on_use_ads_discovery_toggled(self, checked: bool) -> None:
+        self.ads_lib_row_widget.setEnabled(bool(checked))
+        if self._syncing:
+            return
+        self._push_config_to_state()
+
+    @Slot()
+    def _on_browse_ads_library(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select ADS Fibre Class Library",
+            self.edit_ads_library_path.text() or "",
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if path:
+            self.edit_ads_library_path.setText(path)
+            self._on_config_control_changed()
 
     @Slot(bool)
     def _on_scan_use_active_toggled(self, checked: bool) -> None:

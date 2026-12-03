@@ -676,6 +676,7 @@ class CandidateUnit:
     signal_units: str = ""
     proposal_reason: str = ""
     matched_rules: List[Dict[str, Any]] = field(default_factory=list)
+    fibre_type: str = ""
 
     def __post_init__(self):
         if not self.name:
@@ -3568,6 +3569,7 @@ class ViewerState(QObject):
             threshold_signal=float(proposal.threshold_signal),
             signal_units=str(proposal.signal_units),
             proposal_reason=str(getattr(proposal, "reason", "") or ""),
+            fibre_type=str(getattr(proposal, "fibre_type", "") or ""),
             matched_rules=[dict(r) for r in (getattr(proposal, "matched_rules", None) or [])],
         )
         candidate.tracking_window_ms = self._candidate_tracking_window_ms(candidate)
@@ -3666,6 +3668,9 @@ class ViewerState(QObject):
         candidate.threshold_signal = float(proposal.threshold_signal)
         candidate.signal_units = str(proposal.signal_units)
         candidate.proposal_reason = str(getattr(proposal, "reason", "") or "")
+        prop_ft = str(getattr(proposal, "fibre_type", "") or "")
+        if prop_ft:
+            candidate.fibre_type = prop_ft
         candidate.matched_rules = [
             dict(r) for r in (getattr(proposal, "matched_rules", None) or [])
         ]
@@ -3937,6 +3942,17 @@ class ViewerState(QObject):
             scan_channels=list(self.candidate_config.scan_channels or []),
             proposal_items=snapshot_items,
         )
+        stim_times_s = None
+        try:
+            raw_times = getattr(self.event_signal, "times", self.event_signal)
+            if hasattr(raw_times, "rescale"):
+                t_all = np.asarray(raw_times.rescale(pq.s).magnitude, dtype=np.float64)
+            else:
+                t_all = np.asarray(raw_times, dtype=np.float64)
+            if t_all.ndim == 1 and len(t_all) > end:
+                stim_times_s = t_all[start : end + 1].copy()
+        except Exception:
+            stim_times_s = None
         return {
             "erp_by_channel": erp_by_channel,
             "sampling_rate_hz": self._candidate_sampling_rate(),
@@ -3946,6 +3962,7 @@ class ViewerState(QObject):
             "candidate_memory": candidate_memory,
             "config": snapshot_cfg,
             "waveform_units": units,
+            "stim_times_s": stim_times_s,
             "truncated": bool(self._candidate_scan_truncated),
         }
 
@@ -4117,7 +4134,7 @@ class ViewerState(QObject):
         )
         evt = unit.event
         evt.annotations["type"] = "unit"
-        evt.annotations["fibre_type"] = ""
+        evt.annotations["fibre_type"] = str(getattr(candidate, "fibre_type", "") or "")
         evt.annotations["notes"] = candidate.notes if candidate.notes_edited else ""
         evt.annotations["auto_track"] = True
         evt.annotations["tracking_window_ms"] = float(candidate.tracking_window_ms)
@@ -4135,6 +4152,7 @@ class ViewerState(QObject):
             event=evt,
             channel=candidate.channel,
             neighbor_channels=list(candidate.neighbor_channels),
+            fibre_type=str(getattr(candidate, "fibre_type", "") or ""),
             notes=str(evt.annotations.get("notes", "")),
             idx_arr=[None for _ in range((len(self.event_signal) if self.event_signal is not None else 0))],
             auto_track=True,

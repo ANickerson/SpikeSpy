@@ -1,5 +1,4 @@
 
-- refactor out calculations to some processing step not part of the views themselves (code readability)
 - ensure the new PGViews keep all the same features as the original
 - fix the parameters window to only show parametrs of latest valid window (not just jumping on every window)
     - have the windows register their options to this paramters window rather than the bar above

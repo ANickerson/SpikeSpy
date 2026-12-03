@@ -445,3 +445,54 @@ def test_legacy_mpl_package_and_left_docked_property_pane(qtbot):
     mdi.settings_panel.setActiveView(mdi.btn_add_panel)
     assert mdi.settings_panel.active_view is w_st
 
+
+def test_matplotlib_panels_in_legacy_add_panel_menu(qtbot):
+    """Verify Matplotlib-based panels are grouped under the Legacy submenu in Add Panel dropdowns."""
+    from spikespy.SpikeSpy import MdiView
+    from spikespy.ChannelGroupContainer import ChannelGroupContainerView
+
+    state = _make_synthetic_state(n_sweeps=3)
+    mdi = MdiView(state=state, check_updates=False)
+    qtbot.addWidget(mdi)
+
+    submenus = {
+        act.text(): [a.text() for a in act.menu().actions()]
+        for act in mdi.btn_add_panel.menu().actions()
+        if act.menu() is not None
+    }
+    assert "Legacy" in submenus
+    assert submenus["Legacy"] == [
+        "MultiTrace (Matplotlib)",
+        "MultiTraceFixedView (Matplotlib)",
+        "SingleTraceView (Matplotlib)",
+        "UnitView (Matplotlib)",
+        "UnitFootprintView (Matplotlib)",
+    ]
+    for name, action_texts in submenus.items():
+        if name == "Legacy":
+            continue
+        for text in action_texts:
+            assert "Matplotlib" not in text
+
+    container = ChannelGroupContainerView(state=state)
+    qtbot.addWidget(container)
+    c_submenus = {
+        act.text(): [a.text() for a in act.menu().actions()]
+        for act in container.btn_add_subview.menu().actions()
+        if act.menu() is not None
+    }
+    assert "Legacy" in c_submenus
+    assert c_submenus["Legacy"] == [
+        "MultiTrace (Matplotlib)",
+        "SingleTrace (Matplotlib)",
+        "MultiTraceFixed (Matplotlib)",
+        "UnitView (Matplotlib)",
+        "UnitFootprint (Matplotlib)",
+    ]
+    for name, action_texts in c_submenus.items():
+        if name == "Legacy":
+            continue
+        for text in action_texts:
+            assert "Matplotlib" not in text
+
+

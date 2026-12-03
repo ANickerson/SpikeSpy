@@ -189,11 +189,18 @@ class SpikeDetectorPlugin:
         p = self.merge_params(params)
         max_skip = int(p.get("max_skip", 1))
         track_limit = int(p.get("track_limit", 0))
+        adaptive = bool(p.get("adaptive_window", False))
+        base_win_ms = float(p.get("window_ms", p.get("window_size", 5.0)) or 5.0)
+        base_half_win = max(1, int(round((base_win_ms / 1000.0) * float(fs_hz) / 2.0)))
 
         n_stims = erp_2d.shape[0]
+        n_samples = erp_2d.shape[1] if erp_2d.ndim > 1 else 0
         if start_stim < 0 or start_stim >= n_stims:
             return {}
 
+        from ..unit_tracking import AdaptiveTrackerState
+
+        adapt_state = AdaptiveTrackerState(base_half_win, enabled=adaptive)
         end_stim = n_stims if track_limit <= 0 else min(n_stims, start_stim + track_limit + 1)
         cur_idx = int(start_sample_idx)
         cur_skip = 0
@@ -206,19 +213,27 @@ class SpikeDetectorPlugin:
             if multi_channel_erp_getter is not None:
                 mc_getter = lambda ch, s=stim_idx: multi_channel_erp_getter(ch, s)
 
+            expected, radius = adapt_state.predict(cur_idx, cur_skip, n_samples)
+            step_p = p
+            if adaptive and radius != base_half_win:
+                step_p = dict(p)
+                step_p["window_ms"] = (2.0 * float(radius) / float(fs_hz)) * 1000.0
+
             hit = self.detect_sweep(
                 erp_2d[stim_idx],
                 fs_hz=fs_hz,
-                expected_idx=cur_idx,
-                params=p,
+                expected_idx=expected,
+                params=step_p,
                 multi_channel_getter=mc_getter,
                 template_matcher=template_matcher,
             )
             if hit is not None:
+                adapt_state.update(cur_idx, int(hit), sweeps_elapsed=cur_skip + 1)
                 cur_idx = int(hit)
                 tracked[int(stim_idx)] = cur_idx
                 cur_skip = 0
             else:
+                adapt_state.on_miss()
                 cur_skip += 1
                 if cur_skip > max_skip:
                     break
@@ -593,9 +608,6 @@ class ZScoreThresholdDetector(SpikeDetectorPlugin):
         window_ms = float(p.get("window_ms", p.get("window_size", 5.0)))
         min_dist = max(1, int(round(float(p.get("min_distance_ms", 1.5)) * sr / 1000.0)))
 
-        med, sigma = self._estimate_sigma(arr, use_mad=use_mad)
-        sig = self._prepare_signal(arr, polarity, med)
-
         half_win = max(1, int(round((window_ms / 1000.0) * sr / 2.0)))
         if exp_idx is None:
             win_start, win_end = 0, n
@@ -609,7 +621,18 @@ class ZScoreThresholdDetector(SpikeDetectorPlugin):
         if win_end <= win_start:
             return None
 
-        w = sig[win_start:win_end]
+        pre_med = p.get("_precomputed_med")
+        pre_sigma = p.get("_precomputed_sigma")
+        if pre_med is not None and pre_sigma is not None:
+            med = float(pre_med)
+            sigma = max(float(pre_sigma), 1e-12)
+            # Only slice the search window instead of transforming the full sweep
+            w = self._prepare_signal(arr[win_start:win_end], polarity, med)
+        else:
+            med, sigma = self._estimate_sigma(arr, use_mad=use_mad)
+            sig = self._prepare_signal(arr, polarity, med)
+            w = sig[win_start:win_end]
+
         height = z_thresh * sigma
         peaks, _ = find_peaks(w, height=height, distance=min_dist)
         if len(peaks) == 0:

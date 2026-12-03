@@ -294,3 +294,133 @@ def test_simplified_proposal_config_view_progressive_disclosure_and_tracking_con
     new_idx = state.accept_candidate(visible[0].candidate_id)
     assert new_idx >= 1
     assert state.spike_groups[new_idx].tracking_window_ms >= 4.5
+
+
+def test_blanking_end_blank_and_max_latency_suppress_boundary_artifacts():
+    fs_hz = 10000.0
+    n_sweeps, n_samples = 40, 1000  # 100 ms sweeps
+    rng = np.random.default_rng(99)
+    erp = rng.normal(0.0, 0.015, size=(n_sweeps, n_samples)).astype(np.float64)
+    shape_wf = generate_template_shape("biphasic_neg_pos", fs_hz, width_ms=2.0)
+    half = shape_wf.size // 2
+
+    def _add_peak(sweep_i, sample_i, amp):
+        s0 = max(0, sample_i - half)
+        s1 = min(n_samples, sample_i + half + 1)
+        erp[sweep_i, s0:s1] += amp * shape_wf[s0 - (sample_i - half) : s1 - (sample_i - half)]
+
+    for i in range(n_sweeps):
+        # Early stimulus artifact at 4.0 ms (sample 40)
+        _add_peak(i, 40, 5.0)
+        # Trailing next-stimulus artifact at 98.0 ms (sample 980)
+        _add_peak(i, 980, 6.0)
+        # Real unit at 45.0 ms (sample 450)
+        _add_peak(i, 450, 2.0)
+        # Late unit at 75.0 ms (sample 750)
+        _add_peak(i, 750, 2.2)
+
+    # Default blank_ms=10.0, end_blank_ms=5.0 ignores 4ms and 98ms artifacts
+    cfg = CandidateScanConfig(template_refine=False, min_peak_snr=4.0)
+    props = detect_candidates({"CH0": erp}, fs_hz, 0, n_sweeps - 1, config=cfg)
+    lats_ms = sorted(round(p.latency_center_s * 1000.0) for p in props)
+    assert lats_ms == [45, 75]
+
+    # Explicit max_latency_ms=60.0 excludes the 75ms unit as well
+    cfg_cap = CandidateScanConfig(
+        template_refine=False, min_peak_snr=4.0, max_latency_ms=60.0
+    )
+    props_cap = detect_candidates({"CH0": erp}, fs_hz, 0, n_sweeps - 1, config=cfg_cap)
+    assert len(props_cap) == 1
+    assert abs(props_cap[0].latency_center_s * 1000.0 - 45.0) <= 1.0
+
+
+def test_local_recurrence_seeding_ignores_high_snr_single_sweep_noise():
+    fs_hz = 10000.0
+    n_sweeps, n_samples = 60, 1000  # 100 ms sweeps
+    rng = np.random.default_rng(7)
+    erp = rng.normal(0.0, 0.015, size=(n_sweeps, n_samples)).astype(np.float64)
+    shape_wf = generate_template_shape("biphasic_neg_pos", fs_hz, width_ms=2.0)
+    half = shape_wf.size // 2
+
+    # Inject 300 isolated high-SNR noise spikes (> max_attempts=240!) at random latencies
+    for _ in range(300):
+        sw = int(rng.integers(0, n_sweeps))
+        samp = int(rng.integers(150, 850))
+        if abs(samp - 400) < 40:
+            continue
+        erp[sw, samp] += float(rng.uniform(0.4, 1.0))
+
+    # Real recurring unit at 40.0 ms with moderate amplitude
+    for sw in range(n_sweeps):
+        s0 = 400 - half
+        s1 = 400 + half + 1
+        erp[sw, s0:s1] += 0.25 * shape_wf
+
+    cfg = CandidateScanConfig(
+        template_refine=False,
+        min_peak_snr=3.5,
+        max_candidates=3,
+        max_per_channel=1,
+    )
+    props = detect_candidates({"CH0": erp}, fs_hz, 0, n_sweeps - 1, config=cfg)
+    assert len(props) == 1
+    assert abs(props[0].latency_center_s * 1000.0 - 40.0) <= 1.0
+    assert props[0].hits >= 50
+
+
+def test_adaptive_window_follows_rapid_ads_drift_and_syncs_in_tracking_view(qtbot):
+    from spikespy.TrackingView import TrackingView
+
+    fs_hz = 10000.0
+    n_sweeps, n_samples = 25, 1000
+    rng = np.random.default_rng(42)
+    erp = rng.normal(0.0, 0.015, size=(n_sweeps, n_samples)).astype(np.float64)
+    shape_wf = generate_template_shape("biphasic_neg_pos", fs_hz, width_ms=2.0)
+    half = shape_wf.size // 2
+
+    # Accelerate from +1.0 ms/sweep to +2.6 ms/sweep (exceeds fixed half_win=2.0ms!)
+    lat_ms = 25.0
+    expected = {}
+    for i in range(n_sweeps):
+        if i > 0:
+            step = 1.0 if i <= 3 else 2.6
+            lat_ms += step
+        samp = int(round(lat_ms * fs_hz / 1000.0))
+        expected[i] = samp
+        s0 = max(0, samp - half)
+        s1 = min(n_samples, samp + half + 1)
+        erp[i, s0:s1] += 2.0 * shape_wf[s0 - (samp - half) : s1 - (samp - half)]
+
+    fixed = trace_bidirectional(
+        erp,
+        fs_hz,
+        seed_stim=0,
+        seed_sample=expected[0],
+        algorithm="zscore",
+        params={"z_thresh": 4.0, "polarity": "both", "window_ms": 4.0, "adaptive_window": False},
+        max_skip=1,
+    )
+    adaptive = trace_bidirectional(
+        erp,
+        fs_hz,
+        seed_stim=0,
+        seed_sample=expected[0],
+        algorithm="zscore",
+        params={"z_thresh": 4.0, "polarity": "both", "window_ms": 4.0, "adaptive_window": True},
+        max_skip=1,
+    )
+    assert len(fixed) <= 6
+    assert len(adaptive) == n_sweeps
+
+    # Verify TrackingView exposes and persists Adaptive Drift Window
+    state = ViewerState()
+    sig = neo.AnalogSignal(np.zeros((1000, 1)) * pq.mV, sampling_rate=fs_hz * pq.Hz)
+    evt = neo.Event(np.array([0.0, 0.05]) * pq.s)
+    state.set_data(analog_signal=sig, event_signal=evt, spike_groups=[])
+    tv = TrackingView(state=state)
+    qtbot.addWidget(tv)
+    assert hasattr(tv, "qcb_adaptive_window")
+    assert tv.qcb_adaptive_window.isChecked() is False
+    tv.qcb_adaptive_window.setChecked(True)
+    assert state.getUnitGroup().tracking_params.get("adaptive_window") is True
+

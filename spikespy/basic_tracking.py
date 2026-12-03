@@ -20,22 +20,32 @@ def track_basic(
     track_limit=0,
     algorithm: str = "basic",
     params: Optional[Dict[str, Any]] = None,
+    adaptive_window: bool = False,
 ):
     """
     basic tracking as per APTrack plugin
 
     given an identified time & threshold, look at track below within a given window for a threshold crossing, repeat until end
     """
+    from .unit_tracking import AdaptiveTrackerState
+
     start_idx = stimulus_events.as_array().searchsorted(starting_time)
     offset = starting_time - stimulus_events[start_idx - 1]
 
     traced_times = []
     skipped = 0
 
+    sr = float(raw_data.sampling_rate.rescale(pq.Hz).magnitude)
+    win_s = float(
+        window.rescale(pq.s).magnitude if hasattr(window, "rescale") else window
+    )
+    win_ms = win_s * 1000.0
+    base_half_win = max(1, int(round((win_s / 2.0) * sr)))
+    use_adaptive = bool(adaptive_window or (params or {}).get("adaptive_window", False))
+    adapt_state = AdaptiveTrackerState(base_half_win, enabled=use_adaptive)
+
     if algorithm != "basic":
         detector = SpikeDetectorRegistry.get(algorithm)
-        sr = float(raw_data.sampling_rate.rescale(pq.Hz).magnitude)
-        win_ms = float(window.rescale(pq.ms).magnitude if hasattr(window, "rescale") else window * 1000.0)
         thresh_val = float(threshold.rescale(pq.mV).magnitude if hasattr(threshold, "rescale") else threshold)
         merged_params = {
             **detector.default_params(),
@@ -48,8 +58,22 @@ def track_basic(
         for idx, x in enumerate(stimulus_events[start_idx:]):
             if (track_limit > 0) and (track_limit < idx):
                 break
-            timeslice = raw_data.time_slice(x + offset - (window / 2), x + offset + (window / 2))
+            prev_samp = int(round(float(offset.rescale(pq.s).magnitude) * sr))
+            exp_samp, rad_samp = adapt_state.predict(
+                prev_samp, skipped, max(prev_samp + base_half_win * 4, 1)
+            )
+            pred_offset = (exp_samp / sr) * pq.s if use_adaptive else offset
+            half_win_q = (rad_samp / sr) * pq.s if use_adaptive else (window / 2)
+            step_params = merged_params
+            if use_adaptive and rad_samp != base_half_win:
+                step_params = dict(merged_params)
+                step_params["window_ms"] = (2.0 * float(rad_samp) / sr) * 1000.0
+
+            timeslice = raw_data.time_slice(
+                x + pred_offset - half_win_q, x + pred_offset + half_win_q
+            )
             if timeslice is None or len(timeslice) == 0:
+                adapt_state.on_miss()
                 skipped += 1
                 if skipped > max_skip:
                     break
@@ -59,14 +83,18 @@ def track_basic(
                 arr * timeslice.units if hasattr(timeslice, "units") else arr,
                 fs_hz=sr,
                 expected_idx=len(arr) // 2,
-                params=merged_params,
+                params=step_params,
             )
             if hit is not None and 0 <= hit < len(timeslice.times):
-                skipped = 0
                 max_ts = timeslice.times[int(hit)]
                 traced_times.append(max_ts.rescale("s"))
-                offset = max_ts - x
+                new_offset = max_ts - x
+                new_samp = int(round(float(new_offset.rescale(pq.s).magnitude) * sr))
+                adapt_state.update(prev_samp, new_samp, sweeps_elapsed=skipped + 1)
+                offset = new_offset
+                skipped = 0
             else:
+                adapt_state.on_miss()
                 skipped += 1
             if skipped > max_skip:
                 break
@@ -82,8 +110,15 @@ def track_basic(
             logger.info("Stopping tracking as hit the track_limit")
             break
 
+        prev_samp = int(round(float(offset.rescale(pq.s).magnitude) * sr))
+        exp_samp, rad_samp = adapt_state.predict(
+            prev_samp, skipped, max(prev_samp + base_half_win * 4, 1)
+        )
+        pred_offset = (exp_samp / sr) * pq.s if use_adaptive else offset
+        half_win_q = (rad_samp / sr) * pq.s if use_adaptive else (window / 2)
+
         timeslice = raw_data.time_slice(
-            x + offset - (window / 2), x + offset + (window / 2)
+            x + pred_offset - half_win_q, x + pred_offset + half_win_q
         )
         if flip:
             timeslice = timeslice * -1
@@ -91,11 +126,15 @@ def track_basic(
         max_val = timeslice[max_idx]
 
         if max_val >= threshold and threshold >= 0:
-            skipped = 0
             max_ts = timeslice.times[max_idx]
             traced_times.append(max_ts.rescale("s"))
-            offset = max_ts - x
+            new_offset = max_ts - x
+            new_samp = int(round(float(new_offset.rescale(pq.s).magnitude) * sr))
+            adapt_state.update(prev_samp, new_samp, sweeps_elapsed=skipped + 1)
+            offset = new_offset
+            skipped = 0
         else:
+            adapt_state.on_miss()
             skipped += 1
             logger.info("max < threshold")
         if skipped > max_skip:

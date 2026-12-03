@@ -334,6 +334,11 @@ class ViewSettingsPanel(QWidget):
         self.placeholder.setStyleSheet("color: #888; padding: 20px;")
         self.container_layout.addWidget(self.placeholder)
 
+        # Channel Group Container sub-view & layout controls
+        self.grp_container = self._create_container_group()
+        self.container_layout.addWidget(self.grp_container)
+        self.grp_container.setVisible(False)
+
         # MultiTrace settings group
         self.grp_multitrace = self._create_multitrace_group()
         self.container_layout.addWidget(self.grp_multitrace)
@@ -393,6 +398,100 @@ class ViewSettingsPanel(QWidget):
     # ---------------------------------------------------------
     # Editor Creation
     # ---------------------------------------------------------
+    def _create_container_group(self) -> QGroupBox:
+        grp = QGroupBox("Channel Group Sub-Views", self)
+        layout = QVBoxLayout(grp)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(4)
+
+        self.btn_container_add_subview = QToolButton(grp)
+        self.btn_container_add_subview.setText("+ Add Sub-View ▾")
+        self.btn_container_add_subview.setPopupMode(QToolButton.InstantPopup)
+        self.btn_container_add_subview.setToolTip(
+            "Add a trace, unit, or nested channel group view into this Channel Group container."
+        )
+        self._container_add_menu = QMenu(self.btn_container_add_subview)
+        self.btn_container_add_subview.setMenu(self._container_add_menu)
+        btn_row.addWidget(self.btn_container_add_subview)
+
+        self.btn_container_layout = QToolButton(grp)
+        self.btn_container_layout.setText("📐 Layout ▾")
+        self.btn_container_layout.setPopupMode(QToolButton.InstantPopup)
+        self.btn_container_layout.setToolTip(
+            "Arrange sub-views inside this Channel Group container."
+        )
+        self._container_layout_menu = QMenu(self.btn_container_layout)
+        self.btn_container_layout.setMenu(self._container_layout_menu)
+        btn_row.addWidget(self.btn_container_layout)
+
+        self.btn_container_flip_split = QPushButton("⬍ Flip Split", grp)
+        self.btn_container_flip_split.setToolTip(
+            "Toggle horizontal or vertical arrangement of sub-views in this container."
+        )
+        self.btn_container_flip_split.clicked.connect(self._on_container_flip_split)
+        btn_row.addWidget(self.btn_container_flip_split)
+
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+        self.lbl_container_status = QLabel("", grp)
+        self.lbl_container_status.setStyleSheet("color: #666; font-size: 11px;")
+        layout.addWidget(self.lbl_container_status)
+
+        return grp
+
+    def _populate_container(self, container):
+        self._container_add_menu.clear()
+        if hasattr(container, "populate_add_view_menu"):
+            container.populate_add_view_menu(self._container_add_menu)
+
+        self._container_layout_menu.clear()
+        if hasattr(container, "populate_layout_menu"):
+            container.populate_layout_menu(self._container_layout_menu)
+            for act in self._container_layout_menu.actions():
+                act.triggered.connect(lambda _=False, c=container: self._update_container_status(c))
+
+        for sig_name in ("viewAdded", "viewRemoved"):
+            sig = getattr(container, sig_name, None)
+            if sig is not None:
+                try:
+                    slot = lambda _w=None, c=container: self._on_container_views_changed(c)
+                    sig.connect(slot)
+                    self._current_view_connections.append((sig, slot))
+                except Exception:
+                    pass
+
+        self._update_container_status(container)
+
+    def _on_container_views_changed(self, container):
+        self._update_container_status(container)
+        self.refresh_target_views()
+
+    def _update_container_status(self, container=None):
+        if container is None:
+            container = self._find_parent_container(self.active_view)
+        if container is None or not self._is_view_alive(container):
+            self.lbl_container_status.setText("")
+            return
+        n_views = len(getattr(container, "sub_views", []))
+        layout_name = getattr(container, "_current_layout", "vertical")
+        noun = "sub-view" if n_views == 1 else "sub-views"
+        if n_views == 0:
+            self.lbl_container_status.setText(
+                "No sub-views yet — click '+ Add Sub-View' or right-click inside the container."
+            )
+        else:
+            self.lbl_container_status.setText(f"{n_views} {noun} • layout: {layout_name}")
+
+    def _on_container_flip_split(self):
+        container = self._find_parent_container(self.active_view)
+        if container is not None and hasattr(container, "_toggle_orientation"):
+            container._toggle_orientation()
+            self._update_container_status(container)
+
     def _create_multitrace_group(self) -> QGroupBox:
         grp = QGroupBox("MultiTrace Configuration")
         layout = QVBoxLayout(grp)
@@ -1254,6 +1353,7 @@ class ViewSettingsPanel(QWidget):
         alive = self._is_view_alive(self.active_view)
         if not alive:
             self.placeholder.setVisible(in_view)
+            self.grp_container.setVisible(False)
             self.grp_multitrace.setVisible(False)
             self.grp_singletrace.setVisible(False)
             self.grp_fixed.setVisible(False)
@@ -1274,12 +1374,14 @@ class ViewSettingsPanel(QWidget):
         is_fix = "MultiTraceFixed" in c_name
         is_unit = "UnitView" in c_name or "UnitFootprint" in c_name or "UnitPG" in c_name
         has_custom = getattr(self, "_custom_plugin_grp", None) is not None
-        has_any_view_grp = is_mt or is_st or is_fix or is_unit or has_custom
+        has_container = self._find_parent_container(self.active_view) is not None
+        has_any_view_grp = is_mt or is_st or is_fix or is_unit or has_custom or has_container
         has_nav = (
             hasattr(self.active_view, "get_view_range")
             and callable(getattr(self.active_view, "get_view_range"))
         ) or hasattr(self.active_view, "ax")
 
+        self.grp_container.setVisible(in_view and has_container)
         self.grp_multitrace.setVisible(in_view and is_mt)
         self.grp_singletrace.setVisible(in_view and is_st)
         self.grp_fixed.setVisible(in_view and is_fix)
@@ -2154,6 +2256,7 @@ class ViewSettingsPanel(QWidget):
         try:
             # Hide all groups first
             self.placeholder.setVisible(False)
+            self.grp_container.setVisible(False)
             self.grp_multitrace.setVisible(False)
             if hasattr(self, "mt_plot_manager"):
                 self.mt_plot_manager.set_view(None)
@@ -2243,6 +2346,11 @@ class ViewSettingsPanel(QWidget):
                 self.placeholder.setText(
                     f"{c_name} has no view-specific visual parameters."
                 )
+
+            # Populate Channel Group Container controls if active view is or lives in a container
+            parent_container = self._find_parent_container(view)
+            if parent_container is not None:
+                self._populate_container(parent_container)
 
             # Populate Navigation & Limits group if supported
             if (

@@ -185,7 +185,9 @@ class ProposalDetectorItem:
 class CandidateScanConfig:
     """Tunable values for candidate search.  All times are milliseconds."""
 
-    blank_ms: float = 1.0
+    blank_ms: float = 10.0
+    end_blank_ms: float = 5.0
+    max_latency_ms: float = 0.0
     min_peak_distance_ms: float = 0.5
     min_peak_snr: float = 3.0
     tolerance_ms: float = 1.0
@@ -214,6 +216,10 @@ class CandidateScanConfig:
     use_tracking: bool = True
     tracking_window_ms: float = 4.0
     tracking_max_skips: int = 2
+    adaptive_tracking: bool = True
+    use_ads_discovery: bool = False
+    ads_match_window_ms: float = 4.0
+    ads_library_path: str = ""
 
 
 @dataclass
@@ -257,6 +263,7 @@ class CandidateProposal:
     neighbor_channels: List[str] = field(default_factory=list)
     reason: str = ""
     matched_rules: List[Dict[str, Any]] = field(default_factory=list)
+    fibre_type: str = ""
     _mean_waveform: Optional[np.ndarray] = field(
         default=None, repr=False, compare=False
     )
@@ -276,6 +283,7 @@ class _PeakRow:
     scores: np.ndarray
     amplitudes: np.ndarray
     sigma: float
+    median: float = 0.0
 
 
 def _as_float_array(value: Any) -> np.ndarray:
@@ -283,18 +291,38 @@ def _as_float_array(value: Any) -> np.ndarray:
     return np.asarray(arr, dtype=np.float64)
 
 
-def _robust_sigma(arr: np.ndarray) -> float:
+def _robust_median_sigma(arr: np.ndarray) -> Tuple[float, float]:
     if arr.size == 0:
-        return 1e-12
+        return 0.0, 1e-12
     med = float(np.median(arr))
     mad = float(np.median(np.abs(arr - med)))
     if mad > 0:
-        return max(mad / 0.6745, 1e-12)
-    return max(float(np.std(arr)), 1e-12)
+        return med, max(mad / 0.6745, 1e-12)
+    return med, max(float(np.std(arr)), 1e-12)
+
+
+def _robust_sigma(arr: np.ndarray) -> float:
+    return _robust_median_sigma(arr)[1]
 
 
 def _samples_for_ms(ms: float, fs_hz: float) -> int:
     return max(1, int(round(float(ms) * float(fs_hz) / 1000.0)))
+
+
+def _max_sample_index(
+    n_samples: int,
+    fs_hz: float,
+    blank_samples: int,
+    config: CandidateScanConfig,
+) -> int:
+    """Return exclusive upper sample bound respecting ``end_blank_ms`` and ``max_latency_ms``."""
+    end_blank_ms = float(getattr(config, "end_blank_ms", 0.0) or 0.0)
+    end_blank_samples = _samples_for_ms(end_blank_ms, fs_hz) if end_blank_ms > 0.0 else 0
+    max_idx = n_samples - end_blank_samples
+    max_lat_ms = float(getattr(config, "max_latency_ms", 0.0) or 0.0)
+    if max_lat_ms > 0.0:
+        max_idx = min(max_idx, _samples_for_ms(max_lat_ms, fs_hz))
+    return max(min(blank_samples + 1, n_samples), min(max_idx, n_samples))
 
 
 def _window_px(ms: float, fs_hz: float) -> int:
@@ -371,6 +399,8 @@ def _extract_peak_row_for_algorithm(
     min_idx: int,
     algorithm_name: str,
     sigma: float,
+    median: float = 0.0,
+    max_idx: Optional[int] = None,
 ) -> _PeakRow:
     empty = np.empty(0, dtype=np.float64)
     algorithm = str(algorithm_name or "zscore")
@@ -380,50 +410,50 @@ def _extract_peak_row_for_algorithm(
 
     params = _detector_params(config, sigma, algorithm_override=algorithm)
     min_distance = _samples_for_ms(config.min_peak_distance_ms, fs_hz)
-    work = np.asarray(sweep, dtype=np.float64).copy()
-    if min_idx > 0:
-        work[: min(int(min_idx), work.size)] = float(np.median(work))
+    s0 = max(0, int(min_idx))
+    hi_idx = sweep.size if max_idx is None else min(int(max_idx), sweep.size)
+    if hi_idx <= s0:
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, median)
+    sub = np.asarray(sweep[s0:hi_idx], dtype=np.float64)
 
     try:
         if algorithm == "zscore":
-            cand = peak_finder(algorithm, work, fs_hz, params)
-            raw_idx = np.asarray(cand.sample_indices, dtype=np.int64)
+            cand = peak_finder(algorithm, sub, fs_hz, params)
+            raw_idx = np.asarray(cand.sample_indices, dtype=np.int64) + s0
             raw_scores = np.asarray(cand.scores, dtype=np.float64)
-            mask = (raw_idx >= min_idx) & (raw_idx < sweep.size)
+            mask = (raw_idx >= s0) & (raw_idx < hi_idx)
             idx = raw_idx[mask]
             scores = (
                 raw_scores[mask]
                 if raw_scores.shape == raw_idx.shape
                 else np.abs(_as_float_array(sweep)[np.clip(idx, 0, sweep.size - 1)])
             )
-            amp = _as_float_array(sweep)[np.clip(idx, 0, sweep.size - 1)] - float(
-                np.median(sweep)
-            )
-            return _PeakRow(*_dedupe_peaks(idx, scores, amp, min_distance), sigma)
+            amp = _as_float_array(sweep)[np.clip(idx, 0, sweep.size - 1)] - median
+            return _PeakRow(*_dedupe_peaks(idx, scores, amp, min_distance), sigma, median)
     except Exception:  # noqa: BLE001 - detector failures must not kill a scan
         logger.debug("Candidate peak finder failed", exc_info=True)
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, median)
 
     # basic / wavelet / custom detectors do not consistently expose polarity in
     # find_candidates, so run one pass on the trace and one on the inverted
     # trace, then merge.
     try:
-        forwards = peak_finder(algorithm, work, fs_hz, params)
-        backwards = peak_finder(algorithm, -work, fs_hz, params)
+        forwards = peak_finder(algorithm, sub, fs_hz, params)
+        backwards = peak_finder(algorithm, -sub, fs_hz, params)
     except Exception:  # noqa: BLE001
         logger.debug("Candidate peak finder failed", exc_info=True)
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, median)
 
     idx_parts: List[np.ndarray] = []
     score_parts: List[np.ndarray] = []
     amp_parts: List[np.ndarray] = []
     for cand, _flip in ((forwards, 1.0), (backwards, -1.0)):
-        raw_idx = np.asarray(cand.sample_indices, dtype=np.int64)
-        mask = (raw_idx >= min_idx) & (raw_idx < sweep.size)
+        raw_idx = np.asarray(cand.sample_indices, dtype=np.int64) + s0
+        mask = (raw_idx >= s0) & (raw_idx < hi_idx)
         idx = raw_idx[mask]
         if idx.size == 0:
             continue
-        signed = _as_float_array(sweep)[idx] - float(np.median(sweep))
+        signed = _as_float_array(sweep)[idx] - median
         raw_scores = np.asarray(cand.scores, dtype=np.float64)
         if raw_scores.shape == raw_idx.shape:
             raw_scores = raw_scores[mask]
@@ -438,7 +468,7 @@ def _extract_peak_row_for_algorithm(
         amp_parts.append(signed)
 
     if not idx_parts:
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, median)
     return _PeakRow(
         *_dedupe_peaks(
             np.concatenate(idx_parts),
@@ -447,6 +477,7 @@ def _extract_peak_row_for_algorithm(
             min_distance,
         ),
         sigma,
+        median,
     )
 
 
@@ -456,12 +487,16 @@ def _extract_peak_row(
     config: CandidateScanConfig,
     peak_finder: Callable[..., Any],
     min_idx: int,
+    max_idx: Optional[int] = None,
 ) -> _PeakRow:
     """Find peaks on one sweep using the configured detector(s)."""
     empty = np.empty(0, dtype=np.float64)
-    sigma = _robust_sigma(sweep)
-    if sweep.size == 0 or fs_hz <= 0:
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+    s0 = max(0, int(min_idx))
+    hi_idx = sweep.size if max_idx is None else min(int(max_idx), sweep.size)
+    active_slice = sweep[s0:hi_idx] if hi_idx > s0 else sweep
+    median, sigma = _robust_median_sigma(active_slice)
+    if sweep.size == 0 or fs_hz <= 0 or hi_idx <= s0:
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, median)
 
     enabled = [
         str(a).strip()
@@ -471,13 +506,13 @@ def _extract_peak_row(
     if len(enabled) > 1:
         rows = [
             _extract_peak_row_for_algorithm(
-                sweep, fs_hz, config, peak_finder, min_idx, algo, sigma
+                sweep, fs_hz, config, peak_finder, min_idx, algo, sigma, median, max_idx
             )
             for algo in enabled
         ]
         idx_parts = [r.indices for r in rows if r.indices.size > 0]
         if not idx_parts:
-            return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+            return _PeakRow(empty.astype(np.int64), empty, empty, sigma, median)
         score_parts = [r.scores for r in rows if r.indices.size > 0]
         amp_parts = [r.amplitudes for r in rows if r.indices.size > 0]
         min_distance = _samples_for_ms(config.min_peak_distance_ms, fs_hz)
@@ -489,6 +524,7 @@ def _extract_peak_row(
                 min_distance,
             ),
             sigma,
+            median,
         )
 
     return _extract_peak_row_for_algorithm(
@@ -499,6 +535,8 @@ def _extract_peak_row(
         min_idx,
         str(config.algorithm or "zscore"),
         sigma,
+        median,
+        max_idx,
     )
 
 
@@ -845,12 +883,16 @@ def _refine_proposal(
         result = matcher.match_single_stimulus(
             getter, expected_idx=expected, search_radius_samples=tolerance
         )
+        blank_samples = _samples_for_ms(config.blank_ms, fs_hz)
+        ch_n_samples = int(arrays[proposal.channel].shape[1])
+        max_sample_idx = _max_sample_index(ch_n_samples, fs_hz, blank_samples, config)
         if result is not None and float(result[1]) >= threshold:
             sample = int(result[0]) + int(conv_shift)
-            refined[global_stim] = int(
-                min(max(sample, 0), int(arrays[proposal.channel].shape[1]) - 1)
-            )
-            refined_scores[global_stim] = float(result[1])
+            if blank_samples <= sample < max_sample_idx:
+                refined[global_stim] = int(sample)
+                refined_scores[global_stim] = float(result[1])
+            elif global_stim in proposal.samples_by_sweep:
+                refined[global_stim] = proposal.samples_by_sweep[global_stim]
         elif global_stim in proposal.samples_by_sweep:
             refined[global_stim] = proposal.samples_by_sweep[global_stim]
 
@@ -876,17 +918,39 @@ def _score_proposal(
     footprint_score: float,
     distinctiveness: float,
     config: CandidateScanConfig,
+    n_sweeps: int = 0,
 ) -> float:
     jitter_score = 1.0 / (
         1.0 + float(jitter_ms) / max(float(config.tolerance_ms), 1e-6)
     )
     snr_score = min(1.0, float(median_snr) / 8.0)
+    if int(n_sweeps) > 8:
+        hit_score = float(
+            np.clip(
+                np.log1p(max(0, int(hits))) / np.log1p(float(max(8, int(n_sweeps)))),
+                0.0,
+                1.0,
+            )
+        )
+    else:
+        hit_score = min(1.0, float(hits) / 8.0)
+
+    is_full_scan = int(n_sweeps) > int(
+        getattr(config, "live_scan_window_sweeps", 40) or 40
+    )
+    if is_full_scan:
+        hit_weight = 0.40
+        recency_weight = 0.0
+    else:
+        hit_weight = 0.30
+        recency_weight = 0.10
+
     return float(
-        0.30 * min(1.0, hits / 8.0)
+        hit_weight * hit_score
         + 0.20 * jitter_score
         + 0.15 * float(waveform_score)
         + 0.10 * snr_score
-        + 0.10 * float(recency_score)
+        + recency_weight * float(recency_score)
         + 0.10 * float(footprint_score)
         + 0.05 * float(distinctiveness)
     )
@@ -969,19 +1033,23 @@ def _extract_template_peaks(
     corr_threshold: float,
     min_distance: int,
     min_idx: int,
+    max_idx: Optional[int] = None,
 ) -> _PeakRow:
     """Extract normalized cross-correlation peaks matching ``template`` on one sweep."""
     empty = np.empty(0, dtype=np.float64)
-    sigma = _robust_sigma(sweep)
     n = sweep.size
     L = template.size
-    if n < L or L < 3:
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+    s0 = max(0, int(min_idx))
+    hi_idx = n if max_idx is None else min(int(max_idx), n)
+    med, sigma = _robust_median_sigma(sweep[s0:hi_idx] if hi_idx > s0 else sweep)
+    if n < L or L < 3 or hi_idx <= s0:
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, med)
 
     work = np.asarray(sweep, dtype=np.float64).copy()
-    med = float(np.median(work))
     if min_idx > 0:
         work[: min(int(min_idx), n)] = med
+    if hi_idx < n:
+        work[max(0, hi_idx) :] = med
 
     # Zero-mean unit-norm template => dot product with local window is invariant to local mean
     num = fftconvolve(work, template[::-1], mode="same")
@@ -996,6 +1064,8 @@ def _extract_template_peaks(
     ncc = np.clip(num / np.maximum(local_norm, min_norm), -1.0, 1.0)
     if min_idx > 0:
         ncc[: min(int(min_idx), n)] = 0.0
+    if hi_idx < n:
+        ncc[max(0, hi_idx) :] = 0.0
 
     peaks, _ = find_peaks(
         ncc,
@@ -1003,11 +1073,11 @@ def _extract_template_peaks(
         distance=max(1, int(min_distance)),
     )
     if peaks.size == 0:
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, med)
     idx = peaks.astype(np.int64)
     scores = ncc[idx].astype(np.float64)
     amps = (work[idx] - med).astype(np.float64)
-    return _PeakRow(*_dedupe_peaks(idx, scores, amps, min_distance), sigma)
+    return _PeakRow(*_dedupe_peaks(idx, scores, amps, min_distance), sigma, med)
 
 
 def _extract_peak_row_for_item(
@@ -1019,12 +1089,15 @@ def _extract_peak_row_for_item(
     min_idx: int,
     waveform_units: Any,
     template_waveform: Optional[np.ndarray] = None,
+    max_idx: Optional[int] = None,
 ) -> _PeakRow:
     """Extract peaks on one sweep according to a single ``ProposalDetectorItem``."""
     empty = np.empty(0, dtype=np.float64)
-    sigma = _robust_sigma(sweep)
-    if sweep.size == 0 or fs_hz <= 0:
-        return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+    s0 = max(0, int(min_idx))
+    hi_idx = sweep.size if max_idx is None else min(int(max_idx), sweep.size)
+    med, sigma = _robust_median_sigma(sweep[s0:hi_idx] if hi_idx > s0 else sweep)
+    if sweep.size == 0 or fs_hz <= 0 or hi_idx <= s0:
+        return _PeakRow(empty.astype(np.int64), empty, empty, sigma, med)
 
     min_dist_ms = float(
         item.params.get("min_distance_ms", config.min_peak_distance_ms)
@@ -1050,12 +1123,14 @@ def _extract_peak_row_for_item(
             corr_threshold=float(item.threshold),
             min_distance=min_distance,
             min_idx=min_idx,
+            max_idx=hi_idx,
         )
 
     work = np.asarray(sweep, dtype=np.float64).copy()
-    med = float(np.median(work))
     if min_idx > 0:
         work[: min(int(min_idx), work.size)] = med
+    if hi_idx < work.size:
+        work[max(0, hi_idx) :] = med
 
     if algo in ("peak_crossing", "basic") and unit in ("mv", "uv", "µv", "μv"):
         thresh_sig = abs(
@@ -1076,7 +1151,7 @@ def _extract_peak_row_for_item(
             passes.append((-centered, -1.0))
         for sig, _sign in passes:
             peaks, _ = find_peaks(sig, height=thresh_sig, distance=max(1, min_distance))
-            mask = (peaks >= min_idx) & (peaks < sweep.size)
+            mask = (peaks >= min_idx) & (peaks < hi_idx)
             idx = peaks[mask].astype(np.int64)
             if idx.size == 0:
                 continue
@@ -1086,7 +1161,7 @@ def _extract_peak_row_for_item(
             score_parts.append(snrs)
             amp_parts.append(amps)
         if not idx_parts:
-            return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+            return _PeakRow(empty.astype(np.int64), empty, empty, sigma, med)
         return _PeakRow(
             *_dedupe_peaks(
                 np.concatenate(idx_parts),
@@ -1095,6 +1170,7 @@ def _extract_peak_row_for_item(
                 min_distance,
             ),
             sigma,
+            med,
         )
 
     if algo in ("peak_crossing", "zscore"):
@@ -1105,10 +1181,11 @@ def _extract_peak_row_for_item(
             "min_distance_ms": min_dist_ms,
         }
         try:
-            cand = peak_finder("zscore", work, fs_hz, params)
-            raw_idx = np.asarray(cand.sample_indices, dtype=np.int64)
+            sub = np.asarray(sweep[s0:hi_idx], dtype=np.float64)
+            cand = peak_finder("zscore", sub, fs_hz, params)
+            raw_idx = np.asarray(cand.sample_indices, dtype=np.int64) + s0
             raw_scores = np.asarray(cand.scores, dtype=np.float64)
-            mask = (raw_idx >= min_idx) & (raw_idx < sweep.size)
+            mask = (raw_idx >= s0) & (raw_idx < hi_idx)
             idx = raw_idx[mask]
             scores = (
                 raw_scores[mask]
@@ -1117,14 +1194,16 @@ def _extract_peak_row_for_item(
                 / max(sigma, 1e-12)
             )
             amps = work[np.clip(idx, 0, sweep.size - 1)] - med
-            return _PeakRow(*_dedupe_peaks(idx, scores, amps, min_distance), sigma)
+            return _PeakRow(*_dedupe_peaks(idx, scores, amps, min_distance), sigma, med)
         except Exception:  # noqa: BLE001
             logger.debug("Item zscore peak finder failed", exc_info=True)
-            return _PeakRow(empty.astype(np.int64), empty, empty, sigma)
+            return _PeakRow(empty.astype(np.int64), empty, empty, sigma, med)
 
     # Wavelet or custom registry detector
     item_cfg = CandidateScanConfig(
         blank_ms=config.blank_ms,
+        end_blank_ms=config.end_blank_ms,
+        max_latency_ms=config.max_latency_ms,
         min_peak_distance_ms=min_dist_ms,
         min_peak_snr=float(item.threshold),
         tolerance_ms=config.tolerance_ms,
@@ -1134,7 +1213,7 @@ def _extract_peak_row_for_item(
     if algo == "wavelet":
         item_cfg.detector_params["threshold_sigma"] = float(item.threshold)
     return _extract_peak_row_for_algorithm(
-        sweep, fs_hz, item_cfg, peak_finder, min_idx, algo, sigma
+        sweep, fs_hz, item_cfg, peak_finder, min_idx, algo, sigma, med, hi_idx
     )
 
 
@@ -1199,6 +1278,7 @@ def _detect_channel_bands(
     """Cluster recurring latency bands on a single channel from per-sweep peaks."""
     arr = all_arrays[channel]
     n_samples = int(arr.shape[1])
+    max_idx = _max_sample_index(n_samples, fs_hz, blank_samples, config)
     support, recent_support = _support_maps(rows, n_samples, tolerance, recency)
     peaks, _ = find_peaks(
         support,
@@ -1209,7 +1289,7 @@ def _detect_channel_bands(
     out: List[CandidateProposal] = []
     for center_idx in np.asarray(peaks, dtype=np.int64):
         center_idx = int(center_idx)
-        if center_idx < blank_samples:
+        if center_idx < blank_samples or center_idx >= max_idx:
             continue
         samples_by_sweep: Dict[int, int] = {}
         raw_scores: List[float] = []
@@ -1334,6 +1414,7 @@ def _detect_channel_bands(
             evidence.footprint_score,
             distinctiveness,
             config,
+            n_sweeps=len(rows),
         )
         sigma = float(np.median([r.sigma for r in rows])) if rows else 0.0
         det_params = detector_params_fn(sigma)
@@ -1471,23 +1552,45 @@ def _detect_channel_tracks(
     track_win_ms = max(0.2, float(getattr(config, "tracking_window_ms", 4.0) or 4.0))
     half_win = max(1, int(round((track_win_ms / 1000.0) * fs_hz / 2.0)))
     max_skip = max(0, int(getattr(config, "tracking_max_skips", 2)))
+    adaptive_tracking = bool(getattr(config, "adaptive_tracking", True))
     claim_tol = max(1, int(merge_tol), int(tolerance))
+    max_idx = _max_sample_index(n_samples, fs_hz, blank_samples, config)
 
-    # Collect candidate seed peaks from all sweeps, strongest first
-    seeds: List[Tuple[float, int, int, float]] = []
+    # Collect candidate seed peaks from all sweeps, ranked by local temporal
+    # recurrence (how many neighboring sweeps have a peak within half_win) first
+    # and single-sweep SNR second, so recurring units beat isolated noise spikes.
+    neighbor_radius = max(2, min(4, max_skip + 1))
+
+    def _has_near_peak(indices: np.ndarray, sample_i: int, rad: int) -> bool:
+        if indices.size == 0:
+            return False
+        pos = int(np.searchsorted(indices, sample_i))
+        if pos < indices.size and abs(int(indices[pos]) - sample_i) <= rad:
+            return True
+        if pos > 0 and abs(int(indices[pos - 1]) - sample_i) <= rad:
+            return True
+        return False
+
+    seeds: List[Tuple[int, float, int, int, float]] = []
     for local, row in enumerate(rows):
         if row.indices.size == 0:
             continue
+        lo_nb = max(0, local - neighbor_radius)
+        hi_nb = min(n_sweeps, local + neighbor_radius + 1)
         for idx_val, sc_val, amp_val in zip(row.indices, row.scores, row.amplitudes):
             s_i = int(idx_val)
-            if s_i < blank_samples or s_i >= n_samples:
+            if s_i < blank_samples or s_i >= max_idx:
                 continue
-            seeds.append((float(sc_val), int(local), s_i, float(amp_val)))
+            local_sup = 0
+            for nb in range(lo_nb, hi_nb):
+                if nb != local and _has_near_peak(rows[nb].indices, s_i, half_win):
+                    local_sup += 1
+            seeds.append((local_sup, float(sc_val), int(local), s_i, float(amp_val)))
 
     if not seeds:
         return []
 
-    seeds.sort(key=lambda t: (-t[0], t[1]))
+    seeds.sort(key=lambda t: (-t[0], -t[1], t[2]))
 
     sigma = float(np.median([r.sigma for r in rows])) if rows else 0.0
     base_det_params = detector_params_fn(sigma)
@@ -1552,7 +1655,7 @@ def _detect_channel_tracks(
     attempts = 0
     recent_cutoff_local = max(0, n_sweeps - int(recency))
 
-    for seed_score, seed_local, seed_sample, seed_amp in seeds:
+    for _local_sup, seed_score, seed_local, seed_sample, seed_amp in seeds:
         if attempts >= max_attempts or len(out) >= max_tracks_per_channel:
             break
         if _is_claimed(seed_local, seed_sample):
@@ -1577,28 +1680,43 @@ def _detect_channel_tracks(
         for direction in (1, -1):
             prev_sample = seed_sample
             misses = 0
+            adapt_state = unit_tracking.AdaptiveTrackerState(
+                half_win, enabled=adaptive_tracking
+            )
             local = seed_local + direction
             while 0 <= local < n_sweeps:
+                expected, radius = adapt_state.predict(
+                    prev_sample,
+                    misses,
+                    n_samples,
+                    min_sample=blank_samples,
+                    max_sample=max_idx,
+                )
                 hit_tuple = _nearest_peak_with_polarity(
-                    rows[local], prev_sample, half_win, prefer_sign
+                    rows[local], expected, radius, prefer_sign
                 )
                 if hit_tuple is None and direct_detector is not None:
+                    call_params = dict(step_params)
+                    call_params["_precomputed_med"] = float(rows[local].median)
+                    call_params["_precomputed_sigma"] = float(rows[local].sigma)
+                    if adaptive_tracking and radius != half_win:
+                        call_params["window_ms"] = (2.0 * float(radius) / fs_hz) * 1000.0
                     try:
                         det_idx = direct_detector.detect_sweep(
                             sweep_wf=arr[local],
                             sampling_rate=fs_hz,
-                            expected_idx=prev_sample,
-                            params=step_params,
+                            expected_idx=expected,
+                            params=call_params,
                         )
                     except Exception:
                         det_idx = None
                     if (
                         det_idx is not None
-                        and blank_samples <= int(det_idx) < n_samples
-                        and abs(int(det_idx) - prev_sample) <= half_win
+                        and blank_samples <= int(det_idx) < max_idx
+                        and abs(int(det_idx) - expected) <= radius
                     ):
                         s_i = int(det_idx)
-                        med_l = float(np.median(arr[local]))
+                        med_l = float(rows[local].median)
                         amp_l = float(arr[local, s_i] - med_l)
                         sig_l = max(float(rows[local].sigma), 1e-12)
                         snr_l = abs(amp_l) / sig_l
@@ -1609,11 +1727,15 @@ def _detect_channel_tracks(
                         if passes_filter:
                             hit_tuple = (s_i, snr_l, amp_l)
 
-                if hit_tuple is not None and hit_tuple[0] >= blank_samples:
+                if hit_tuple is not None and blank_samples <= hit_tuple[0] < max_idx:
                     traced_local[local] = hit_tuple
+                    adapt_state.update(
+                        prev_sample, hit_tuple[0], sweeps_elapsed=misses + 1
+                    )
                     prev_sample = hit_tuple[0]
                     misses = 0
                 else:
+                    adapt_state.on_miss()
                     misses += 1
                     if misses > max_skip:
                         break
@@ -1729,10 +1851,12 @@ def _detect_channel_tracks(
             evidence.footprint_score,
             distinctiveness,
             config,
+            n_sweeps=n_sweeps,
         )
         det_params = dict(base_det_params)
         det_params["window_ms"] = track_win_ms
         det_params["max_skip"] = max_skip
+        det_params["adaptive_window"] = adaptive_tracking
         threshold_signal = float(
             det_params.get("threshold") or (float(config.min_peak_snr) * float(sigma))
         )
@@ -1970,6 +2094,7 @@ def _harmonize_rule_proposals(
             evidence.footprint_score,
             evidence.distinctiveness,
             config,
+            n_sweeps=n_sweeps,
         )
         n_rules = len(distinct_rule_indices)
         # Multi-rule agreement bonus (capped at 1.0)
@@ -2031,6 +2156,188 @@ def _harmonize_rule_proposals(
     return harmonized
 
 
+def _detect_channel_ads_proposals(
+    channel: str,
+    rows: List[_PeakRow],
+    arr: np.ndarray,
+    stim_times_s: np.ndarray,
+    start: int,
+    fs_hz: float,
+    tolerance: int,
+    recency: int,
+    accepted: Dict[str, List[Dict[int, int]]],
+    config: CandidateScanConfig,
+) -> List[CandidateProposal]:
+    """Run ADS-warped fibre discovery on one channel's extracted peak rows."""
+    from .ads_model import discover_fibres_from_spikes, load_class_library
+
+    n_sweeps, n_samples = arr.shape
+    if n_sweeps < 8 or len(stim_times_s) < n_sweeps:
+        return []
+
+    custom_library = None
+    lib_path = str(getattr(config, "ads_library_path", "") or "").strip()
+    if lib_path:
+        try:
+            custom_library = load_class_library(lib_path)
+        except Exception:  # noqa: BLE001 - fall back to default library
+            logger.warning("Could not load ADS library from %s; using default", lib_path, exc_info=True)
+
+    sw_list: List[np.ndarray] = []
+    lat_list: List[np.ndarray] = []
+    score_lookup: Dict[Tuple[int, int], float] = {}
+    for local_i, row in enumerate(rows[:n_sweeps]):
+        if row.indices.size == 0:
+            continue
+        sw_list.append(np.full(row.indices.size, local_i, dtype=int))
+        lat_list.append((row.indices.astype(np.float64) / fs_hz) * 1000.0)
+        for s_idx, sc in zip(row.indices, row.scores):
+            score_lookup[(local_i, int(s_idx))] = float(sc)
+
+    if not sw_list:
+        return []
+
+    spike_sweeps = np.concatenate(sw_list)
+    spike_lats = np.concatenate(lat_list)
+    min_sweeps = max(int(config.min_hits), min(25, max(8, n_sweeps // 6)))
+    match_win = max(1.0, float(getattr(config, "ads_match_window_ms", 4.0) or 4.0))
+
+    fibres = discover_fibres_from_spikes(
+        stim_times_s[:n_sweeps],
+        spike_sweeps,
+        spike_lats,
+        library=custom_library,
+        max_fibres=max(1, int(config.max_per_channel)),
+        match_window_ms=match_win,
+        min_sweeps=min_sweeps,
+        min_sweep_fraction=0.10,
+        use_hill=True,
+    )
+
+    accepted_units = accepted.get(channel, [])
+    suppress_thresh = float(getattr(config, "accepted_overlap_suppress", 0.6) or 0.6)
+    half_wf = max(2, int(round(1.5 * fs_hz / 1000.0)))
+    tol_samples = max(float(tolerance), match_win * fs_hz / 1000.0)
+    out: List[CandidateProposal] = []
+
+    for fibre in fibres:
+        samples_by_sweep: Dict[int, int] = {}
+        snrs: List[float] = []
+        snippets: List[np.ndarray] = []
+
+        for sw_local, lat_ms in zip(fibre.matched_sweeps, fibre.matched_latencies_ms):
+            s_idx = int(np.clip(int(round(lat_ms * fs_hz / 1000.0)), 0, n_samples - 1))
+            # Snap to nearest peak in that row if available
+            row = rows[int(sw_local)]
+            if row.indices.size > 0:
+                nearest_i = int(np.argmin(np.abs(row.indices - s_idx)))
+                s_idx = int(row.indices[nearest_i])
+            global_stim = start + int(sw_local)
+            samples_by_sweep[global_stim] = s_idx
+            snrs.append(score_lookup.get((int(sw_local), s_idx), float(config.min_peak_snr)))
+            lo = s_idx - half_wf
+            hi = s_idx + half_wf + 1
+            if lo >= 0 and hi <= n_samples:
+                snippets.append(arr[int(sw_local), lo:hi])
+
+        if len(samples_by_sweep) < int(config.min_hits):
+            continue
+
+        # Suppress if overlapping an already-accepted unit on this channel
+        overlaps_accepted = False
+        for acc_map in accepted_units:
+            if not acc_map:
+                continue
+            ov = sum(
+                1
+                for g_st, s_idx in samples_by_sweep.items()
+                if g_st in acc_map and abs(acc_map[g_st] - s_idx) <= tol_samples
+            )
+            if ov / max(1, len(samples_by_sweep)) >= suppress_thresh:
+                overlaps_accepted = True
+                break
+        if overlaps_accepted:
+            continue
+
+        mean_wf: Optional[np.ndarray] = None
+        wf_corr = 0.0
+        if snippets:
+            mat = np.vstack(snippets)
+            mean_wf = np.mean(mat, axis=0)
+            m0 = mean_wf - float(np.mean(mean_wf))
+            mnorm = float(np.linalg.norm(m0))
+            if mnorm > 1e-12:
+                corrs = []
+                for sn in mat:
+                    s0 = sn - float(np.mean(sn))
+                    snorm = float(np.linalg.norm(s0))
+                    if snorm > 1e-12:
+                        corrs.append(float(np.dot(s0, m0) / (snorm * mnorm)))
+                if corrs:
+                    wf_corr = float(np.mean(corrs))
+
+        ordered_stims = sorted(samples_by_sweep.keys())
+        hits = len(ordered_stims)
+        recent_cutoff = start + n_sweeps - recency
+        recent_hits = sum(1 for st in ordered_stims if st >= recent_cutoff)
+        recency_score = min(1.0, float(recent_hits) / float(max(1, min(recency, hits))))
+        median_snr = float(np.median(snrs)) if snrs else float(config.min_peak_snr)
+        jitter_ms = float(fibre.fit.mae_ms) if np.isfinite(fibre.fit.mae_ms) else 1.0
+        wf_score = float(np.clip(0.5 + 0.5 * wf_corr, 0.0, 1.0))
+
+        # Use resting L0 or latest predicted latency as center
+        center_ms = float(fibre.matched_latencies_ms[-1]) if len(fibre.matched_latencies_ms) else float(fibre.params.L0_ms)
+        center_samples = float(center_ms * fs_hz / 1000.0)
+        evidence = CandidateEvidence(
+            hit_count=hits,
+            recent_hit_count=recent_hits,
+            jitter_ms=jitter_ms,
+            hit_rate=float(hits) / float(max(1, n_sweeps)),
+            median_snr=median_snr,
+            waveform_score=wf_score,
+            footprint_score=0.5,
+            recency_score=recency_score,
+            distinctiveness=float(np.clip(fibre.fit.r2, 0.0, 1.0)) if np.isfinite(fibre.fit.r2) else 0.5,
+        )
+        score = _score_proposal(
+            hits,
+            jitter_ms,
+            median_snr,
+            wf_score,
+            recency_score,
+            0.5,
+            evidence.distinctiveness,
+            config,
+            n_sweeps=n_sweeps,
+        )
+        reason = (
+            f"ADS {fibre.fibre_type} "
+            f"(L0={fibre.params.L0_ms:.1f}ms, slow={fibre.fit.max_slowing_pct:.0f}%, R2={fibre.fit.r2:.2f})"
+        )
+        out.append(
+            CandidateProposal(
+                channel=channel,
+                latency_center_samples=center_samples,
+                latency_center_s=center_samples / fs_hz,
+                latency_tolerance_samples=tol_samples,
+                score=score,
+                samples_by_sweep=samples_by_sweep,
+                hits=hits,
+                last_seen_stim=int(ordered_stims[-1]),
+                first_seen_stim=int(ordered_stims[0]),
+                waveform_correlation=wf_corr,
+                snr=median_snr,
+                algorithm=str(config.algorithm or "zscore"),
+                detector_params=dict(config.detector_params or {}),
+                evidence=evidence,
+                reason=reason,
+                fibre_type=str(fibre.fibre_type or ""),
+                _mean_waveform=mean_wf,
+            )
+        )
+    return out
+
+
 def detect_candidates(
     erp_by_channel: Dict[str, np.ndarray],
     sampling_rate_hz: float,
@@ -2041,6 +2348,7 @@ def detect_candidates(
     config: Optional[CandidateScanConfig] = None,
     peak_finder: Optional[Callable[..., Any]] = None,
     waveform_units: Any = None,
+    stim_times_s: Optional[Sequence[float]] = None,
 ) -> List[CandidateProposal]:
     """Detect recurring latency bands in stimulus-locked ERP arrays.
 
@@ -2134,6 +2442,7 @@ def detect_candidates(
             item_peak_rows: Dict[str, List[_PeakRow]] = {}
             for ch in target_channels:
                 arr = all_arrays[ch]
+                ch_max_idx = _max_sample_index(arr.shape[1], fs_hz, blank_samples, config)
                 rows = [
                     _extract_peak_row_for_item(
                         arr[local],
@@ -2144,6 +2453,7 @@ def detect_candidates(
                         blank_samples,
                         waveform_units,
                         template_waveform=tpl_wf,
+                        max_idx=ch_max_idx,
                     )
                     for local in range(arr.shape[0])
                 ]
@@ -2258,8 +2568,11 @@ def detect_candidates(
     else:
         # Legacy single/ensemble mode
         for channel, arr in all_arrays.items():
+            ch_max_idx = _max_sample_index(arr.shape[1], fs_hz, blank_samples, config)
             peak_rows_by_channel[channel] = [
-                _extract_peak_row(arr[local], fs_hz, config, peak_finder, blank_samples)
+                _extract_peak_row(
+                    arr[local], fs_hz, config, peak_finder, blank_samples, max_idx=ch_max_idx
+                )
                 for local in range(arr.shape[0])
             ]
         use_tracking = bool(getattr(config, "use_tracking", False))
@@ -2318,6 +2631,44 @@ def detect_candidates(
                     )
                 )
 
+    if bool(getattr(config, "use_ads_discovery", False)):
+        # Build or normalize stimulus timestamps for the scanned window
+        for channel, arr in all_arrays.items():
+            n_sw = int(arr.shape[0])
+            if n_sw < 8:
+                continue
+            rows = peak_rows_by_channel.get(channel)
+            if rows is None:
+                ch_max_idx = _max_sample_index(arr.shape[1], fs_hz, blank_samples, config)
+                rows = [
+                    _extract_peak_row(
+                        arr[local], fs_hz, config, peak_finder, blank_samples, max_idx=ch_max_idx
+                    )
+                    for local in range(n_sw)
+                ]
+            if stim_times_s is not None and len(stim_times_s) >= n_sw:
+                st_arr = np.asarray(stim_times_s[:n_sw], dtype=np.float64)
+            else:
+                # Fallback to 0.25 Hz uniform spacing if stimulus times were not supplied
+                st_arr = np.arange(n_sw, dtype=np.float64) * 4.0
+            try:
+                proposals.extend(
+                    _detect_channel_ads_proposals(
+                        channel,
+                        rows,
+                        arr,
+                        st_arr,
+                        start,
+                        fs_hz,
+                        tolerance,
+                        recency,
+                        accepted,
+                        config,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - ADS discovery is best-effort
+                logger.debug("ADS candidate discovery failed on %s", channel, exc_info=True)
+
     if not proposals:
         return []
 
@@ -2366,6 +2717,7 @@ def detect_candidates(
                 proposals[i].evidence.footprint_score,
                 proposals[i].evidence.distinctiveness,
                 config,
+                n_sweeps=int(arr.shape[0]),
             )
             if proposals[i].template_refined and proposals[i].reason and "template refined" not in proposals[i].reason:
                 proposals[i].reason = f"{proposals[i].reason} + template refined"
