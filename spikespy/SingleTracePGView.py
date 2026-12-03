@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
+from .dsp.templates import correlate_template_aligned, extract_conv_peaks
 from .ViewerState import ViewerState, tracked_neuron_unit
 from .ChannelGroupBar import ChannelGroupBar
 from .helpers import quiet_fail, run_adaptive_render, qsignal_throttle, notify_view_selected
@@ -130,6 +131,7 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
         # Graphics items (all persistent; per-sweep updates only call setData/setValue)
         self.conv_curve: Optional[pg.PlotDataItem] = None
+        self.conv_heads: Optional[pg.ScatterPlotItem] = None
 
         # Independent channel group and unit binding toolbar (hidden by default; controlled via ViewSettingsPanel or container)
         self.channel_bar = ChannelGroupBar(parent=self, state=self.state)
@@ -395,12 +397,22 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             lambda: self._on_proposal_thresh_line_dragged(is_positive=False)
         )
 
-        # All convolution peaks drawn as one item (vertical segments y=0..1).
+        # Convolution peaks drawn as score-scaled lollipops (stems + circular heads).
         self.conv_curve = pg.PlotDataItem(
-            pen=pg.mkPen(218, 165, 32, 100, width=1), connect="pairs"
+            pen=pg.mkPen(218, 165, 32, 160, width=1.5), connect="pairs"
         )
         self.top_plot.addItem(self.conv_curve)
         self.conv_curve.setVisible(False)
+
+        self.conv_heads = pg.ScatterPlotItem(
+            size=6,
+            symbol="o",
+            pen=pg.mkPen(184, 134, 11, 220, width=1),
+            brush=pg.mkBrush(235, 180, 30, 220),
+        )
+        self.conv_heads.setZValue(5)
+        self.top_plot.addItem(self.conv_heads)
+        self.conv_heads.setVisible(False)
 
         # Convolution template preview (normalized and aligned to the spike).
         self.template_curve = pg.PlotDataItem(
@@ -996,7 +1008,10 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         # Convolution peaks computed in the worker
         conv_result = result.get("convolution")
         if conv_result:
-            self._apply_conv_peaks(conv_result.get("peaks"))
+            self._apply_conv_peaks(
+                conv_result.get("peaks"),
+                conv_result.get("scores"),
+            )
 
         # Peak positions for peak finding
         peaks = result.get("peaks")
@@ -1365,12 +1380,18 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.template_curve.setData(x=x, y=y)
         self.template_curve.setVisible(True)
 
-    def _apply_conv_peaks(self, peaks: Optional[np.ndarray]):
-        """Draw convolution peaks using a single pair-connected curve."""
+    def _apply_conv_peaks(
+        self,
+        peaks: Optional[np.ndarray],
+        scores: Optional[np.ndarray] = None,
+    ):
+        """Draw convolution peaks as score-scaled lollipops (stems + dots)."""
         if self.conv_curve is None:
             return
         if peaks is None or len(peaks) == 0:
             self.conv_curve.setVisible(False)
+            if self.conv_heads is not None:
+                self.conv_heads.setVisible(False)
             return
 
         sr = self._sampling_rate_hz()
@@ -1380,11 +1401,32 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         pre_offset_s = getattr(self.state, "pre_offset_s", 0.0) if self.state else 0.0
         pre_samples = int(round(pre_offset_s * sr))
 
-        times = (np.asarray(peaks, dtype=np.float64) - pre_samples) / sr
+        peaks_arr = np.asarray(peaks, dtype=np.float64).ravel()
+        times = (peaks_arr - pre_samples) / sr
+        n_peaks = times.size
+
+        if scores is not None and len(scores) == n_peaks:
+            scores_arr = np.asarray(scores, dtype=np.float64).ravel()
+            finite_mask = np.isfinite(scores_arr)
+            max_score = float(np.max(scores_arr[finite_mask])) if np.any(finite_mask) else 0.0
+            if max_score > 0.0:
+                rel = np.clip(np.where(finite_mask, scores_arr / max_score, 0.0), 0.0, 1.0)
+                heights = 0.15 + 0.75 * rel
+            else:
+                heights = np.full(n_peaks, 0.85, dtype=np.float64)
+        else:
+            heights = np.full(n_peaks, 0.85, dtype=np.float64)
+
         xs = np.repeat(times, 2)
-        ys = np.tile(np.array([0.0, 1.0]), len(times))
+        ys = np.empty(2 * n_peaks, dtype=np.float64)
+        ys[0::2] = 0.0
+        ys[1::2] = heights
         self.conv_curve.setData(x=xs, y=ys, connect="pairs")
         self.conv_curve.setVisible(True)
+
+        if self.conv_heads is not None:
+            self.conv_heads.setData(x=times, y=heights)
+            self.conv_heads.setVisible(True)
 
     def _update_spike_markers(self):
         """Update markers for non-live/interactive paths using in-place items."""
@@ -1773,6 +1815,7 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 "spike_group": sg,
                 "event_signal": self.state.event_signal,
                 "sampling_rate": self._sampling_rate_hz(),
+                "pre_offset_s": float(getattr(self.state, "pre_offset_s", 0.0) or 0.0),
                 "channels": list(channel_erps.keys()),
                 "channel_erps": channel_erps,
             },
@@ -1805,6 +1848,9 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         if not self._templates or stimno < 0 or stimno >= erp_mag.shape[0]:
             return np.zeros(width, dtype=np.float32)
 
+        sr = self._sampling_rate_hz()
+        pre_samples = int(0.010 * sr) if sr > 0 else None
+
         composite_conv = None
         for ch, tpl in self._templates.items():
             erp_ch = (
@@ -1821,15 +1867,15 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             if sweep_data.size == 0:
                 continue
 
-            tpl = np.asarray(tpl, dtype=np.float32)[: sweep_data.size]
-            if tpl.size == 0:
+            tpl_arr = np.asarray(tpl, dtype=np.float32)[: sweep_data.size]
+            if tpl_arr.size == 0:
                 continue
-            std_sweep = float(np.std(sweep_data))
-            norm_sweep = sweep_data / (std_sweep if std_sweep > 1e-8 else 1.0)
-            c = fftconvolve(norm_sweep, tpl, mode="same").astype(np.float32)
-            c = c[: sweep_data.size]
-            c[0 : len(tpl)] = 0
-            c[-len(tpl) :] = 0
+            anchor = (
+                pre_samples
+                if (pre_samples is not None and 0 <= pre_samples < tpl_arr.size)
+                else tpl_arr.size // 2
+            )
+            c = correlate_template_aligned(sweep_data, tpl_arr, anchor_idx=anchor)
             if composite_conv is None:
                 composite_conv = c
             else:
@@ -1840,17 +1886,16 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         return composite_conv
 
     def _get_conv_peaks(self, conv_row: Optional[np.ndarray]) -> np.ndarray:
-        """Extract peak sample positions from a single-sweep convolution row."""
-        if conv_row is None or len(conv_row) == 0:
-            return np.array([], dtype=int)
-        n = len(conv_row)
-        margin = min(1000, max(1, n // 10))
-        inner = conv_row[margin:-margin] if n > 2 * margin else conv_row
-        if len(inner) == 0:
-            return np.array([], dtype=int)
-        p99 = float(np.percentile(inner, 99))
-        peaks, _ = find_peaks(conv_row, height=p99)
-        return peaks - 1
+        """Extract aligned peak sample positions from a single-sweep correlation row."""
+        sr = self._sampling_rate_hz()
+        min_dist = max(1, int(0.002 * sr)) if sr > 0 else 1
+        peaks, _ = extract_conv_peaks(
+            conv_row,
+            percentile=99.0,
+            min_distance=min_dist,
+            max_peaks=100,
+        )
+        return peaks
 
     @quiet_fail
     def update_figure(self, force: bool = False):
@@ -1951,7 +1996,13 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         # compute the fallback for offline/interactive paths.
         if not getattr(self.state, "is_streaming", False):
             conv_row = self.conv[stimno] if self.conv is not None else None
-            self._apply_conv_peaks(self._get_conv_peaks(conv_row))
+            peaks = self._get_conv_peaks(conv_row)
+            scores = (
+                conv_row[peaks]
+                if (conv_row is not None and len(peaks) > 0)
+                else None
+            )
+            self._apply_conv_peaks(peaks, scores)
 
     def reset_view(self):
         erp = self.get_erp_signal()

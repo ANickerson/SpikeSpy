@@ -85,8 +85,110 @@ def compute_multi_channel_sweep_conv(
     return composite, peaks.astype(np.int64), composite[peaks].astype(np.float64)
 
 
+def correlate_template_aligned(
+    sweep: np.ndarray,
+    template: np.ndarray,
+    anchor_idx: Optional[int] = None,
+) -> np.ndarray:
+    """Compute cross-correlation of ``sweep`` with ``template`` aligned to ``anchor_idx``.
+
+    Returns a float32 array of the same length as ``sweep`` whose value at index
+    ``t`` is the normalized matched-filter score for a template occurrence whose
+    anchor sample (``template[anchor_idx]``) lands at ``sweep[t]``.
+    """
+    sweep_arr = np.asarray(sweep, dtype=np.float32).ravel()
+    n = sweep_arr.size
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
+
+    tpl = np.asarray(template, dtype=np.float32).ravel()[:n]
+    m = tpl.size
+    if m == 0:
+        return np.zeros(n, dtype=np.float32)
+
+    if anchor_idx is None:
+        anchor = m // 2
+    else:
+        anchor = max(0, min(int(anchor_idx), m - 1))
+
+    sweep_centered = sweep_arr - float(np.mean(sweep_arr))
+    std_sweep = float(np.std(sweep_centered))
+    norm_sweep = (sweep_centered / (std_sweep if std_sweep > 1e-8 else 1.0)).astype(
+        np.float32, copy=False
+    )
+
+    tpl_centered = tpl - float(np.mean(tpl))
+    std_tpl = float(np.std(tpl_centered))
+    norm_tpl = (tpl_centered / (std_tpl if std_tpl > 1e-8 else 1.0)).astype(
+        np.float32, copy=False
+    )
+
+    # Cross-correlation via reversed-template FFT convolution.
+    # For a template occurrence anchored at t_s, scipy's mode="same" places the
+    # peak at: t_s + (m - 1 - anchor) - (m - 1) // 2.
+    raw = fftconvolve(norm_sweep, norm_tpl[::-1], mode="same").astype(np.float32)
+    shift = (m - 1 - anchor) - ((m - 1) // 2)
+
+    if shift == 0:
+        aligned = raw[:n].copy()
+    else:
+        aligned = np.zeros(n, dtype=np.float32)
+        if shift > 0:
+            if shift < n:
+                aligned[: n - shift] = raw[shift:n]
+        else:
+            s = -shift
+            if s < n:
+                aligned[s:n] = raw[: n - s]
+
+    # Zero incomplete edge overlaps where the template extends past sweep bounds.
+    if anchor > 0:
+        aligned[:anchor] = 0.0
+    post = m - 1 - anchor
+    if post > 0:
+        aligned[max(0, n - post) :] = 0.0
+
+    return aligned
+
+
+def extract_conv_peaks(
+    conv_row: Optional[np.ndarray],
+    percentile: float = 99.0,
+    min_distance: int = 1,
+    max_peaks: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract aligned peak sample indices and scores from a correlation row.
+
+    Returns ``(peaks, scores)`` sorted by ascending sample index.
+    """
+    if conv_row is None or len(conv_row) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    arr = np.asarray(conv_row, dtype=np.float32).ravel()
+    n = arr.size
+    margin = min(1000, max(1, n // 10))
+    inner = arr[margin:-margin] if n > 2 * margin else arr
+    if inner.size == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    thresh = max(float(np.percentile(inner, percentile)), 1e-6)
+    peaks, _ = find_peaks(arr, height=thresh, distance=max(1, int(min_distance)))
+    if peaks.size == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    if max_peaks is not None and peaks.size > max_peaks:
+        top_order = np.argsort(arr[peaks])[::-1][: int(max_peaks)]
+        peaks = np.sort(peaks[top_order])
+
+    peaks_i = peaks.astype(np.int64, copy=False)
+    scores_f = arr[peaks_i].astype(np.float32, copy=False)
+    return peaks_i, scores_f
+
+
 __all__ = [
     "MultiChannelTemplateMatcher",
     "compute_single_channel_template_conv",
     "compute_multi_channel_sweep_conv",
+    "correlate_template_aligned",
+    "extract_conv_peaks",
 ]

@@ -16,6 +16,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QThread, QThreadPool, QRunnable, Signal, Slot, QMutex, QWaitCondition
 from scipy.signal import find_peaks, fftconvolve
 
+from .dsp.templates import correlate_template_aligned, extract_conv_peaks
 from .processing import MultiChannelTemplateMatcher
 from .ViewerState import ViewerState, tracked_neuron_unit
 import quantities as pq
@@ -622,11 +623,14 @@ class ViewerWorker(QThread):
         return x_out, y_out
     
     def _compute_convolution(self, p: Dict) -> Optional[Dict]:
-        """Compute multi-channel template convolution for one sweep."""
+        """Compute multi-channel aligned template cross-correlation for one sweep."""
         templates = p.get("templates") or {}
         sweeps = p.get("conv_sweeps") or {}
         if not templates or not sweeps:
             return None
+
+        sr = float(p.get("sampling_rate") or 0.0)
+        pre_samples = int(0.010 * sr) if sr > 0 else None
 
         composite_conv = None
         for ch, tpl in templates.items():
@@ -639,17 +643,15 @@ class ViewerWorker(QThread):
             if sweep_data.size == 0:
                 continue
 
-            tpl = np.asarray(tpl, dtype=np.float32)[: sweep_data.size]
-            if tpl.size == 0:
+            tpl_arr = np.asarray(tpl, dtype=np.float32)[: sweep_data.size]
+            if tpl_arr.size == 0:
                 continue
-            std_sweep = float(np.std(sweep_data))
-            norm_sweep = (
-                sweep_data / (std_sweep if std_sweep > 1e-8 else 1.0)
-            ).astype(np.float32)
-            c = fftconvolve(norm_sweep, tpl, mode="same").astype(np.float32)
-            c = c[: sweep_data.size]
-            c[0 : len(tpl)] = 0
-            c[-len(tpl) :] = 0
+            anchor = (
+                pre_samples
+                if (pre_samples is not None and 0 <= pre_samples < tpl_arr.size)
+                else tpl_arr.size // 2
+            )
+            c = correlate_template_aligned(sweep_data, tpl_arr, anchor_idx=anchor)
             if composite_conv is None:
                 composite_conv = c
             else:
@@ -664,15 +666,19 @@ class ViewerWorker(QThread):
             if len(composite_conv) > 2 * margin
             else composite_conv
         )
-        conv_high = np.percentile(inner, 99)
-        highlight, _ = find_peaks(composite_conv, conv_high)
-        highlight = highlight - 1
-        hl = highlight[np.argsort(composite_conv[highlight])[::-1]]
-        hl_top = hl[0:100]
+        conv_high = max(float(np.percentile(inner, 99)), 1e-6)
+        min_dist = max(1, int(0.002 * sr)) if sr > 0 else 1
+        hl_top, hl_scores = extract_conv_peaks(
+            composite_conv,
+            percentile=99.0,
+            min_distance=min_dist,
+            max_peaks=100,
+        )
 
         return {
             "conv": composite_conv,
             "peaks": hl_top,
+            "scores": hl_scores,
             "high_thresh": conv_high,
         }
     
@@ -862,6 +868,8 @@ class ViewerWorker(QThread):
         sr = p["sampling_rate"]
         pre_samples = int(0.010 * sr)
         post_samples = int(0.020 * sr)
+        pre_offset_s = float(p.get("pre_offset_s", 0.0) or 0.0)
+        erp_pre_samples = int(round(pre_offset_s * sr))
         
         lats = sg.get_latencies(p["event_signal"])
         valid_sweeps = np.where(~np.isnan(lats))[0]
@@ -883,7 +891,7 @@ class ViewerWorker(QThread):
                 if s_idx >= len(erp_ch):
                     continue
                 lat = lats[s_idx]
-                c_idx = int(round(float((lat.rescale(pq.s) * sr).magnitude)))
+                c_idx = int(round(float((lat.rescale(pq.s) * sr).magnitude))) + erp_pre_samples
                 start = c_idx - pre_samples
                 end = c_idx + post_samples
                 sweep_row = erp_ch[s_idx]
@@ -900,6 +908,7 @@ class ViewerWorker(QThread):
             
             if snippets:
                 mean_tpl = np.mean(snippets, axis=0).astype(np.float32)
+                mean_tpl = mean_tpl - float(np.mean(mean_tpl))
                 std_tpl = float(np.std(mean_tpl))
                 norm_tpl = (mean_tpl / (std_tpl if std_tpl > 1e-8 else 1.0)).astype(np.float32)
                 templates[ch] = norm_tpl

@@ -35,6 +35,8 @@ from spikespy.dsp.templates import (
     MultiChannelTemplateMatcher,
     compute_single_channel_template_conv,
     compute_multi_channel_sweep_conv,
+    correlate_template_aligned,
+    extract_conv_peaks,
 )
 from spikespy.dsp.footprint import (
     compute_unit_footprint_from_state,
