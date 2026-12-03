@@ -3467,7 +3467,13 @@ class ViewerState(QObject):
 
     def _candidate_tracking_window_ms(self, candidate: CandidateUnit) -> float:
         jitter = float(getattr(candidate.evidence, "jitter_ms", 0.0) or 0.0)
-        return float(min(10.0, max(2.0, 4.0 * jitter + 0.5)))
+        base = float(min(10.0, max(2.0, 4.0 * jitter + 0.5)))
+        if getattr(self.candidate_config, "use_tracking", False):
+            return max(
+                base,
+                float(getattr(self.candidate_config, "tracking_window_ms", 4.0) or 4.0),
+            )
+        return base
 
     def _candidate_from_proposal(
         self, proposal: CandidateProposal, status: str = "pending"
@@ -3978,6 +3984,15 @@ class ViewerState(QObject):
                 continue
             if key == "harmonize_across_channels":
                 cfg.harmonize_across_channels = bool(value)
+                continue
+            if key == "use_tracking":
+                cfg.use_tracking = bool(value)
+                continue
+            if key == "tracking_window_ms":
+                cfg.tracking_window_ms = max(0.2, float(value or 4.0))
+                continue
+            if key == "tracking_max_skips":
+                cfg.tracking_max_skips = max(0, int(value if value is not None else 2))
                 continue
             setattr(cfg, key, value)
             if key == "scan_interval_ms":

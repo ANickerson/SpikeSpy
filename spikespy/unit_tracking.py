@@ -231,3 +231,83 @@ def track_range(
                     break
 
     return detected
+
+
+def trace_bidirectional(
+    erp: Any,
+    sampling_rate: float,
+    seed_stim: int,
+    seed_sample: int,
+    *,
+    algorithm: str = "basic",
+    params: Optional[Dict[str, Any]] = None,
+    max_skip: int = 1,
+    min_sample: int = 0,
+    template_matcher: Any = None,
+    multi_channel_getter=None,
+) -> Dict[int, int]:
+    """Trace a spike forward and backward from ``(seed_stim, seed_sample)``.
+
+    Uses the same ``SpikeDetectorRegistry`` per-sweep tracker as
+    :func:`track_range`, advancing ``prev_sample`` on each detected sweep so
+    units undergoing activity-dependent slowing (ADS) or recovery are followed
+    smoothly across sweeps.
+    """
+    arr = getattr(erp, "magnitude", erp)
+    arr = np.asarray(arr, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    n_stims = int(arr.shape[0])
+    if n_stims == 0:
+        return {}
+
+    sr = float(
+        sampling_rate.rescale(pq.Hz).magnitude
+        if hasattr(sampling_rate, "rescale")
+        else sampling_rate
+    )
+    if sr <= 0:
+        return {}
+
+    seed_s = int(seed_stim)
+    seed_idx = int(seed_sample)
+    if seed_s < 0 or seed_s >= n_stims or seed_idx < int(min_sample):
+        return {}
+
+    algo = str(algorithm or "basic")
+    detector = SpikeDetectorRegistry.get(algo)
+    merged = detector.merge_params(params)
+    allowed_skips = max(0, int(max_skip))
+    blank = max(0, int(min_sample))
+
+    detected: Dict[int, int] = {seed_s: seed_idx}
+
+    for direction in (1, -1):
+        prev_sample = seed_idx
+        misses = 0
+        stim = seed_s + direction
+        while 0 <= stim < n_stims:
+            try:
+                hit = detector.detect_sweep(
+                    sweep_wf=arr[stim],
+                    sampling_rate=sr,
+                    expected_idx=prev_sample,
+                    params=merged,
+                    template_matcher=template_matcher,
+                    multi_channel_getter=multi_channel_getter,
+                )
+            except Exception:
+                hit = None
+            if hit is not None and int(hit) >= blank:
+                hit_i = int(hit)
+                detected[stim] = hit_i
+                prev_sample = hit_i
+                misses = 0
+            else:
+                misses += 1
+                if misses > allowed_skips:
+                    break
+            stim += direction
+
+    return detected
+

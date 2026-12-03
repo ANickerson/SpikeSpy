@@ -30,6 +30,7 @@ from typing import (
 import numpy as np
 from scipy.signal import fftconvolve, find_peaks
 
+from . import unit_tracking
 from .dsp.detectors import SpikeDetectorRegistry
 
 logger = logging.getLogger(__name__)
@@ -210,6 +211,9 @@ class CandidateScanConfig:
     template_refine: bool = True
     template_corr_threshold: float = 0.35
     max_template_refine_sweeps: int = 2000
+    use_tracking: bool = True
+    tracking_window_ms: float = 4.0
+    tracking_max_skips: int = 2
 
 
 @dataclass
@@ -733,6 +737,47 @@ def _build_template(
     return matcher, list(templates.keys())
 
 
+def _drift_aware_jitter_ms(
+    ordered_latencies_ms: np.ndarray, *, allow_drift: bool = False
+) -> float:
+    """Compute latency jitter in ms.
+
+    When ``allow_drift`` is True (tracing / ADS mode), measures the local
+    linear-trend residual so smooth latency drift (activity-dependent slowing
+    or recovery) is not penalized as random jitter.
+    """
+    if ordered_latencies_ms.size < 2:
+        return 0.0
+    med = float(np.median(ordered_latencies_ms))
+    global_jitter = 1.4826 * float(np.median(np.abs(ordered_latencies_ms - med)))
+    if not allow_drift:
+        return global_jitter
+    if ordered_latencies_ms.size < 3:
+        return 0.0
+    residuals = ordered_latencies_ms[1:-1] - 0.5 * (
+        ordered_latencies_ms[:-2] + ordered_latencies_ms[2:]
+    )
+    # Linear-trend residual of i.i.d. noise has std = sqrt(1.5) * sigma
+    step_jitter = 1.4826 * float(np.median(np.abs(residuals))) / float(np.sqrt(1.5))
+    return min(global_jitter, step_jitter)
+
+
+def _proposals_spatially_close(
+    a: CandidateProposal, b: CandidateProposal, lat_tol: float
+) -> bool:
+    """Return True if two proposals occupy the same latency band or ADS track."""
+    a_map = a.samples_by_sweep
+    b_map = b.samples_by_sweep
+    if a_map and b_map:
+        shared = set(a_map.keys()) & set(b_map.keys())
+        if shared:
+            diffs = [abs(int(a_map[s]) - int(b_map[s])) for s in shared]
+            return float(np.median(diffs)) <= float(lat_tol)
+    return abs(float(a.latency_center_samples) - float(b.latency_center_samples)) <= float(
+        lat_tol
+    )
+
+
 def _refine_proposal(
     proposal: CandidateProposal,
     arrays: Dict[str, np.ndarray],
@@ -755,11 +800,41 @@ def _refine_proposal(
     # at ``pre`` by ``(L - 1) // 2 - pre`` samples relative to the waveform.
     conv_shift = (pre + post - 1) // 2 - pre
 
+    use_traj = bool(getattr(config, "use_tracking", False)) and bool(
+        proposal.samples_by_sweep
+    )
+    if use_traj:
+        known_stims = np.asarray(sorted(proposal.samples_by_sweep.keys()), dtype=np.float64)
+        known_samples = np.asarray(
+            [proposal.samples_by_sweep[int(s)] for s in known_stims], dtype=np.float64
+        )
+        max_skip_margin = max(2, int(getattr(config, "tracking_max_skips", 2)) + 1)
+    else:
+        known_stims = np.empty(0, dtype=np.float64)
+        known_samples = np.empty(0, dtype=np.float64)
+        max_skip_margin = 0
+
     refine_start = max(0, len(local_sweeps) - int(config.max_template_refine_sweeps))
     refined: Dict[int, int] = {}
     refined_scores: Dict[int, float] = {}
     for local in local_sweeps[refine_start:]:
         global_stim = int(scan_start) + int(local)
+
+        if use_traj and known_stims.size > 0:
+            if global_stim in proposal.samples_by_sweep:
+                expected = int(proposal.samples_by_sweep[global_stim])
+            else:
+                # Only refine sweeps within tracking_max_skips+1 of the traced span
+                if (
+                    global_stim < known_stims[0] - max_skip_margin
+                    or global_stim > known_stims[-1] + max_skip_margin
+                ):
+                    continue
+                expected = int(
+                    round(float(np.interp(float(global_stim), known_stims, known_samples)))
+                )
+        else:
+            expected = center
 
         def getter(ch, _local=local):
             arr = arrays.get(ch)
@@ -768,7 +843,7 @@ def _refine_proposal(
             return arr[_local]
 
         result = matcher.match_single_stimulus(
-            getter, expected_idx=center, search_radius_samples=tolerance
+            getter, expected_idx=expected, search_radius_samples=tolerance
         )
         if result is not None and float(result[1]) >= threshold:
             sample = int(result[0]) + int(conv_shift)
@@ -1358,6 +1433,409 @@ def _detect_channel_bands(
     return out
 
 
+def _detect_channel_tracks(
+    channel: str,
+    rows: List[_PeakRow],
+    all_arrays: Dict[str, np.ndarray],
+    all_peak_rows_for_footprint: Dict[str, List[_PeakRow]],
+    start: int,
+    fs_hz: float,
+    blank_samples: int,
+    tolerance: int,
+    merge_tol: int,
+    recency: int,
+    accepted: Dict[str, List[Dict[int, int]]],
+    config: CandidateScanConfig,
+    waveform_units: Any,
+    *,
+    algorithm_name: str,
+    detector_params_fn: Callable[[float], Dict[str, Any]],
+    score_filter_mode: str = "snr",  # "snr" | "corr" | "amplitude"
+    min_score_value: float = 0.0,
+    rule_item: Optional[ProposalDetectorItem] = None,
+    rule_index: int = 0,
+    use_registry_tracker: bool = True,
+) -> List[CandidateProposal]:
+    """Discover recurring units by tracing peaks across sweeps with the tracking algorithm.
+
+    Unlike fixed-latency histogram clustering, sweep-to-sweep tracing advances
+    ``prev_sample`` on every detected sweep (both forward and backward from each
+    seed), allowing units undergoing activity-dependent slowing (ADS) or
+    recovery to be captured as a single coherent proposal.
+    """
+    arr = all_arrays[channel]
+    n_sweeps, n_samples = int(arr.shape[0]), int(arr.shape[1])
+    if n_sweeps == 0 or n_samples == 0:
+        return []
+
+    track_win_ms = max(0.2, float(getattr(config, "tracking_window_ms", 4.0) or 4.0))
+    half_win = max(1, int(round((track_win_ms / 1000.0) * fs_hz / 2.0)))
+    max_skip = max(0, int(getattr(config, "tracking_max_skips", 2)))
+    claim_tol = max(1, int(merge_tol), int(tolerance))
+
+    # Collect candidate seed peaks from all sweeps, strongest first
+    seeds: List[Tuple[float, int, int, float]] = []
+    for local, row in enumerate(rows):
+        if row.indices.size == 0:
+            continue
+        for idx_val, sc_val, amp_val in zip(row.indices, row.scores, row.amplitudes):
+            s_i = int(idx_val)
+            if s_i < blank_samples or s_i >= n_samples:
+                continue
+            seeds.append((float(sc_val), int(local), s_i, float(amp_val)))
+
+    if not seeds:
+        return []
+
+    seeds.sort(key=lambda t: (-t[0], t[1]))
+
+    sigma = float(np.median([r.sigma for r in rows])) if rows else 0.0
+    base_det_params = detector_params_fn(sigma)
+
+    # Decide whether we can invoke the SpikeDetectorRegistry per-sweep tracker
+    # directly as a fallback when a sweep's pre-extracted peak list missed.
+    can_direct_track = (
+        use_registry_tracker
+        and score_filter_mode != "corr"
+        and algorithm_name not in ("template", "wavelet")
+    )
+    direct_detector = None
+    if can_direct_track:
+        try:
+            direct_detector = SpikeDetectorRegistry.get(algorithm_name)
+        except Exception:
+            direct_detector = None
+
+    claimed_by_sweep: Dict[int, List[int]] = {}
+
+    def _is_claimed(local_s: int, sample_i: int) -> bool:
+        pts = claimed_by_sweep.get(local_s)
+        if not pts:
+            return False
+        for existing_s in pts:
+            if abs(existing_s - sample_i) <= claim_tol:
+                return True
+        return False
+
+    def _nearest_peak_with_polarity(
+        row: _PeakRow, expected: int, radius: int, prefer_sign: float
+    ) -> Optional[Tuple[int, float, float]]:
+        if row.indices.size == 0:
+            return None
+        diffs = np.abs(row.indices.astype(np.float64) - float(expected))
+        in_win = np.flatnonzero(diffs <= float(radius))
+        if in_win.size == 0:
+            return None
+        if prefer_sign != 0.0 and in_win.size > 1:
+            same_sign = [
+                int(i)
+                for i in in_win
+                if (row.amplitudes[int(i)] * prefer_sign) >= 0.0
+            ]
+            if same_sign:
+                best = min(same_sign, key=lambda i: float(diffs[i]))
+                return (
+                    int(row.indices[best]),
+                    float(row.scores[best]),
+                    float(row.amplitudes[best]),
+                )
+        best = int(in_win[int(np.argmin(diffs[in_win]))])
+        return (
+            int(row.indices[best]),
+            float(row.scores[best]),
+            float(row.amplitudes[best]),
+        )
+
+    out: List[CandidateProposal] = []
+    max_attempts = max(200, int(config.max_candidates) * 30)
+    max_tracks_per_channel = max(int(config.max_per_channel) * 4, 12)
+    attempts = 0
+    recent_cutoff_local = max(0, n_sweeps - int(recency))
+
+    for seed_score, seed_local, seed_sample, seed_amp in seeds:
+        if attempts >= max_attempts or len(out) >= max_tracks_per_channel:
+            break
+        if _is_claimed(seed_local, seed_sample):
+            continue
+        attempts += 1
+
+        prefer_sign = 1.0 if seed_amp > 0 else (-1.0 if seed_amp < 0 else 0.0)
+        step_params = dict(base_det_params)
+        step_params["window_ms"] = track_win_ms
+        step_params["max_skip"] = max_skip
+        if algorithm_name == "basic" and "threshold" in step_params:
+            t_mag = abs(float(step_params["threshold"]))
+            if prefer_sign < 0:
+                step_params["threshold"] = -t_mag
+            else:
+                step_params["threshold"] = t_mag
+
+        # Trace forward and backward from (seed_local, seed_sample)
+        traced_local: Dict[int, Tuple[int, float, float]] = {
+            seed_local: (seed_sample, seed_score, seed_amp)
+        }
+        for direction in (1, -1):
+            prev_sample = seed_sample
+            misses = 0
+            local = seed_local + direction
+            while 0 <= local < n_sweeps:
+                hit_tuple = _nearest_peak_with_polarity(
+                    rows[local], prev_sample, half_win, prefer_sign
+                )
+                if hit_tuple is None and direct_detector is not None:
+                    try:
+                        det_idx = direct_detector.detect_sweep(
+                            sweep_wf=arr[local],
+                            sampling_rate=fs_hz,
+                            expected_idx=prev_sample,
+                            params=step_params,
+                        )
+                    except Exception:
+                        det_idx = None
+                    if (
+                        det_idx is not None
+                        and blank_samples <= int(det_idx) < n_samples
+                        and abs(int(det_idx) - prev_sample) <= half_win
+                    ):
+                        s_i = int(det_idx)
+                        med_l = float(np.median(arr[local]))
+                        amp_l = float(arr[local, s_i] - med_l)
+                        sig_l = max(float(rows[local].sigma), 1e-12)
+                        snr_l = abs(amp_l) / sig_l
+                        passes_filter = (
+                            (score_filter_mode == "amplitude" and abs(amp_l) >= float(min_score_value))
+                            or (score_filter_mode == "snr" and snr_l >= float(min_score_value))
+                        )
+                        if passes_filter:
+                            hit_tuple = (s_i, snr_l, amp_l)
+
+                if hit_tuple is not None and hit_tuple[0] >= blank_samples:
+                    traced_local[local] = hit_tuple
+                    prev_sample = hit_tuple[0]
+                    misses = 0
+                else:
+                    misses += 1
+                    if misses > max_skip:
+                        break
+                local += direction
+
+        hits = len(traced_local)
+        if hits < int(config.min_hits):
+            continue
+
+        # Skip tracks that heavily overlap already-claimed tracks
+        overlap_claimed = sum(
+            1 for loc, (samp, _, _) in traced_local.items() if _is_claimed(loc, samp)
+        )
+        if overlap_claimed / float(hits) > 0.5:
+            continue
+
+        ordered_locals = sorted(traced_local.keys())
+        samples_by_sweep: Dict[int, int] = {}
+        raw_scores: List[float] = []
+        amps: List[float] = []
+        snrs: List[float] = []
+        ordered_samples: List[int] = []
+        for loc in ordered_locals:
+            samp, sc_val, amp_val = traced_local[loc]
+            samples_by_sweep[int(start) + int(loc)] = int(samp)
+            ordered_samples.append(int(samp))
+            raw_scores.append(float(sc_val))
+            amps.append(float(amp_val))
+            if score_filter_mode == "corr":
+                snrs.append(abs(float(amp_val)) / max(float(rows[loc].sigma), 1e-12))
+            else:
+                snrs.append(float(sc_val))
+
+        values = np.asarray(ordered_samples, dtype=np.float64)
+        latencies_ms = values / fs_hz * 1000.0
+        jitter_ms = _drift_aware_jitter_ms(latencies_ms, allow_drift=True)
+        if jitter_ms > float(config.max_jitter_ms):
+            continue
+
+        median_raw = float(np.median(raw_scores)) if raw_scores else 0.0
+        median_snr = float(np.median(snrs)) if snrs else 0.0
+        median_abs_amp = float(np.median(np.abs(amps))) if amps else 0.0
+        if score_filter_mode == "snr":
+            if median_snr < float(min_score_value):
+                continue
+        elif score_filter_mode == "corr":
+            if median_raw < float(min_score_value):
+                continue
+        elif score_filter_mode == "amplitude":
+            if median_abs_amp < float(min_score_value):
+                continue
+
+        if _suppressed_by_accepted(
+            channel, samples_by_sweep, accepted, max(tolerance, merge_tol), config
+        ):
+            continue
+
+        # Claim all points of this accepted track
+        for loc, samp in zip(ordered_locals, ordered_samples):
+            claimed_by_sweep.setdefault(loc, []).append(samp)
+
+        first_local = ordered_locals[0]
+        last_local = ordered_locals[-1]
+        recent_hits = sum(1 for loc in ordered_locals if loc >= recent_cutoff_local)
+        recency_score = min(1.0, recent_hits / float(max(1, recency)))
+        center_sample = int(round(float(np.median(values))))
+        drift_ms = float(np.max(latencies_ms) - np.min(latencies_ms)) if latencies_ms.size >= 2 else 0.0
+
+        polarity = 0.5
+        if amps:
+            pos = sum(1 for a in amps if a >= 0)
+            polarity = max(pos, len(amps) - pos) / float(len(amps))
+
+        waveform_score = _waveform_score(arr, ordered_locals, ordered_samples, fs_hz)
+        if score_filter_mode == "corr":
+            waveform_score = max(waveform_score, float(np.clip(median_raw, 0.0, 1.0)))
+
+        footprint = 0.5
+        other_channels = [ch for ch in all_peak_rows_for_footprint if ch != channel]
+        if other_channels:
+            matched = 0
+            for loc, sample in zip(ordered_locals, ordered_samples):
+                for other in other_channels:
+                    other_rows = all_peak_rows_for_footprint[other]
+                    if loc >= len(other_rows):
+                        continue
+                    if _nearest_peak(other_rows[loc], sample, tolerance) is not None:
+                        matched += 1
+                        break
+            footprint = matched / float(hits)
+
+        # Distinctiveness: fraction of detected sweeps where this peak is among
+        # the clearest events (approximated cleanly by hit rate relative to background)
+        distinctiveness = float(np.clip(hits / float(max(1, n_sweeps)), 0.0, 1.0))
+
+        evidence = CandidateEvidence(
+            hit_count=hits,
+            recent_hit_count=recent_hits,
+            jitter_ms=float(jitter_ms),
+            hit_rate=hits / float(max(1, n_sweeps)),
+            median_snr=median_snr,
+            waveform_score=float(np.clip(waveform_score, 0.0, 1.0)),
+            footprint_score=float(np.clip(footprint, 0.0, 1.0)),
+            recency_score=float(np.clip(recency_score, 0.0, 1.0)),
+            distinctiveness=distinctiveness,
+        )
+        score = _score_proposal(
+            hits,
+            jitter_ms,
+            median_snr,
+            evidence.waveform_score,
+            evidence.recency_score,
+            evidence.footprint_score,
+            distinctiveness,
+            config,
+        )
+        det_params = dict(base_det_params)
+        det_params["window_ms"] = track_win_ms
+        det_params["max_skip"] = max_skip
+        threshold_signal = float(
+            det_params.get("threshold") or (float(config.min_peak_snr) * float(sigma))
+        )
+
+        drift_note = (
+            f", tracked drift {drift_ms:.1f} ms"
+            if drift_ms > max(1.0, float(config.tolerance_ms) * 1.5)
+            else ""
+        )
+        matched_rules: List[Dict[str, Any]] = []
+        reason = ""
+        if rule_item is not None:
+            if score_filter_mode == "corr":
+                metric_label, metric_val = "corr", median_raw
+            elif score_filter_mode == "amplitude":
+                metric_label, metric_val = "amp", median_abs_amp
+            else:
+                metric_label, metric_val = "SNR", median_snr
+            summary = (
+                _format_rule_summary(
+                    rule_item, channel, hits, metric_label, metric_val
+                )
+                + drift_note
+            )
+            matched_rules.append(
+                {
+                    "rule_index": int(rule_index),
+                    "name": rule_item.display_label(),
+                    "algorithm": rule_item.algorithm,
+                    "channel": channel,
+                    "threshold": float(rule_item.threshold),
+                    "threshold_unit": rule_item.threshold_unit,
+                    "shape": rule_item.template_shape
+                    if rule_item.algorithm == "template"
+                    else "",
+                    "hits": int(hits),
+                    "metric_label": metric_label,
+                    "metric_value": float(metric_val),
+                    "weight": float(rule_item.weight),
+                    "summary": summary,
+                }
+            )
+            reason = summary
+        else:
+            algos_used = [
+                str(a).strip()
+                for a in (getattr(config, "enabled_algorithms", None) or [])
+                if str(a).strip()
+            ]
+            algo_desc = (
+                " + ".join(algos_used) if len(algos_used) > 1 else algorithm_name
+            )
+            reason = (
+                f"{algo_desc} ({channel}, >={float(config.min_peak_snr):.2g} std): "
+                f"{hits} hits, SNR {median_snr:.1f}{drift_note}"
+            )
+            matched_rules.append(
+                {
+                    "rule_index": 0,
+                    "name": algo_desc,
+                    "algorithm": algorithm_name,
+                    "channel": channel,
+                    "threshold": float(config.min_peak_snr),
+                    "threshold_unit": "std",
+                    "shape": "",
+                    "hits": int(hits),
+                    "metric_label": "SNR",
+                    "metric_value": float(median_snr),
+                    "weight": 1.0,
+                    "summary": reason,
+                }
+            )
+
+        out.append(
+            CandidateProposal(
+                channel=channel,
+                latency_center_samples=float(center_sample),
+                latency_center_s=float(center_sample) / fs_hz,
+                latency_tolerance_samples=float(tolerance),
+                score=score,
+                samples_by_sweep=samples_by_sweep,
+                hits=hits,
+                last_seen_stim=int(start) + int(last_local),
+                first_seen_stim=int(start) + int(first_local),
+                polarity_fraction=float(polarity),
+                waveform_correlation=float(evidence.waveform_score),
+                snr=median_snr,
+                neighbor_support=float(evidence.footprint_score),
+                algorithm=algorithm_name,
+                detector_params=det_params,
+                evidence=evidence,
+                threshold_signal=threshold_signal,
+                signal_units=str(waveform_units or ""),
+                reason=reason,
+                matched_rules=matched_rules,
+                _mean_waveform=_mean_snippet_2d(
+                    arr, ordered_locals, ordered_samples, fs_hz
+                ),
+            )
+        )
+    return out
+
+
 def _harmonize_rule_proposals(
     raw_proposals: List[CandidateProposal],
     all_arrays: Dict[str, np.ndarray],
@@ -1391,7 +1869,7 @@ def _harmonize_rule_proposals(
                 float(anchor.latency_tolerance_samples),
                 float(prop.latency_tolerance_samples),
             )
-            if abs(anchor.latency_center_samples - prop.latency_center_samples) > lat_tol:
+            if not _proposals_spatially_close(anchor, prop, lat_tol):
                 continue
 
             anchor_sweeps = set()
@@ -1450,13 +1928,12 @@ def _harmonize_rule_proposals(
         ):
             continue
 
-        values = np.asarray(list(merged_sweeps.values()), dtype=np.float64)
+        ordered_stims = sorted(merged_sweeps.keys())
+        values = np.asarray([merged_sweeps[s] for s in ordered_stims], dtype=np.float64)
         center_sample = int(round(float(np.median(values))))
         latencies_ms = values / fs_hz * 1000.0
-        jitter_ms = (
-            1.4826 * float(np.median(np.abs(latencies_ms - np.median(latencies_ms))))
-            if latencies_ms.size >= 2
-            else 0.0
+        jitter_ms = _drift_aware_jitter_ms(
+            latencies_ms, allow_drift=bool(getattr(config, "use_tracking", False))
         )
         hits = len(merged_sweeps)
         first_seen = min(merged_sweeps.keys())
@@ -1715,30 +2192,58 @@ def detect_candidates(
                 p.setdefault("min_distance_ms", float(config.min_peak_distance_ms))
                 return p
 
+            use_tracking = bool(getattr(config, "use_tracking", False))
+            use_registry_tracker = peak_finder is _registry_peak_finder
             for ch, rows in item_peak_rows.items():
-                raw_rule_proposals.extend(
-                    _detect_channel_bands(
-                        ch,
-                        rows,
-                        all_arrays,
-                        item_peak_rows,
-                        start,
-                        fs_hz,
-                        blank_samples,
-                        tolerance,
-                        merge_tol,
-                        recency,
-                        accepted,
-                        config,
-                        waveform_units,
-                        algorithm_name=item.tracking_algorithm(),
-                        detector_params_fn=_make_item_params,
-                        score_filter_mode=score_mode,
-                        min_score_value=min_score,
-                        rule_item=item,
-                        rule_index=rule_idx,
+                if use_tracking:
+                    raw_rule_proposals.extend(
+                        _detect_channel_tracks(
+                            ch,
+                            rows,
+                            all_arrays,
+                            item_peak_rows,
+                            start,
+                            fs_hz,
+                            blank_samples,
+                            tolerance,
+                            merge_tol,
+                            recency,
+                            accepted,
+                            config,
+                            waveform_units,
+                            algorithm_name=item.tracking_algorithm(),
+                            detector_params_fn=_make_item_params,
+                            score_filter_mode=score_mode,
+                            min_score_value=min_score,
+                            rule_item=item,
+                            rule_index=rule_idx,
+                            use_registry_tracker=use_registry_tracker,
+                        )
                     )
-                )
+                else:
+                    raw_rule_proposals.extend(
+                        _detect_channel_bands(
+                            ch,
+                            rows,
+                            all_arrays,
+                            item_peak_rows,
+                            start,
+                            fs_hz,
+                            blank_samples,
+                            tolerance,
+                            merge_tol,
+                            recency,
+                            accepted,
+                            config,
+                            waveform_units,
+                            algorithm_name=item.tracking_algorithm(),
+                            detector_params_fn=_make_item_params,
+                            score_filter_mode=score_mode,
+                            min_score_value=min_score,
+                            rule_item=item,
+                            rule_index=rule_idx,
+                        )
+                    )
 
         proposals = _harmonize_rule_proposals(
             raw_rule_proposals,
@@ -1757,34 +2262,67 @@ def detect_candidates(
                 _extract_peak_row(arr[local], fs_hz, config, peak_finder, blank_samples)
                 for local in range(arr.shape[0])
             ]
+        use_tracking = bool(getattr(config, "use_tracking", False))
+        enabled_algos = [
+            str(a).strip()
+            for a in (getattr(config, "enabled_algorithms", None) or [])
+            if str(a).strip()
+        ]
+        use_registry_tracker = (
+            peak_finder is _registry_peak_finder and len(enabled_algos) <= 1
+        )
         for channel, rows in peak_rows_by_channel.items():
-            proposals.extend(
-                _detect_channel_bands(
-                    channel,
-                    rows,
-                    all_arrays,
-                    peak_rows_by_channel,
-                    start,
-                    fs_hz,
-                    blank_samples,
-                    tolerance,
-                    merge_tol,
-                    recency,
-                    accepted,
-                    config,
-                    waveform_units,
-                    algorithm_name=str(config.algorithm or "zscore"),
-                    detector_params_fn=lambda sigma: _detector_params(config, sigma),
-                    score_filter_mode="snr",
-                    min_score_value=float(config.min_peak_snr),
+            if use_tracking:
+                proposals.extend(
+                    _detect_channel_tracks(
+                        channel,
+                        rows,
+                        all_arrays,
+                        peak_rows_by_channel,
+                        start,
+                        fs_hz,
+                        blank_samples,
+                        tolerance,
+                        merge_tol,
+                        recency,
+                        accepted,
+                        config,
+                        waveform_units,
+                        algorithm_name=str(config.algorithm or "zscore"),
+                        detector_params_fn=lambda sigma: _detector_params(config, sigma),
+                        score_filter_mode="snr",
+                        min_score_value=float(config.min_peak_snr),
+                        use_registry_tracker=use_registry_tracker,
+                    )
                 )
-            )
+            else:
+                proposals.extend(
+                    _detect_channel_bands(
+                        channel,
+                        rows,
+                        all_arrays,
+                        peak_rows_by_channel,
+                        start,
+                        fs_hz,
+                        blank_samples,
+                        tolerance,
+                        merge_tol,
+                        recency,
+                        accepted,
+                        config,
+                        waveform_units,
+                        algorithm_name=str(config.algorithm or "zscore"),
+                        detector_params_fn=lambda sigma: _detector_params(config, sigma),
+                        score_filter_mode="snr",
+                        min_score_value=float(config.min_peak_snr),
+                    )
+                )
 
     if not proposals:
         return []
 
     # Optional second pass: rebuild a multi-channel template from the best
-    # hits and re-detect each sweep around the band center.
+    # hits and re-detect each sweep around the band center (or traced trajectory).
     if config.template_refine:
         proposals.sort(key=lambda p: p.score, reverse=True)
         refine_budget = max(1, int(config.max_candidates))
@@ -1807,15 +2345,17 @@ def detect_candidates(
             except Exception:  # noqa: BLE001 - refinement is best-effort
                 logger.debug("Candidate template refinement failed", exc_info=True)
             proposals[i].hits = len(proposals[i].samples_by_sweep)
+            ordered_stims = sorted(proposals[i].samples_by_sweep.keys())
             values = np.asarray(
-                list(proposals[i].samples_by_sweep.values()), dtype=np.float64
+                [proposals[i].samples_by_sweep[s] for s in ordered_stims],
+                dtype=np.float64,
             )
             if values.size:
                 latencies_ms = values / fs_hz * 1000.0
-                med = float(np.median(latencies_ms))
                 proposals[i].evidence.hit_count = int(values.size)
-                proposals[i].evidence.jitter_ms = 1.4826 * float(
-                    np.median(np.abs(latencies_ms - med))
+                proposals[i].evidence.jitter_ms = _drift_aware_jitter_ms(
+                    latencies_ms,
+                    allow_drift=bool(getattr(config, "use_tracking", False)),
                 )
             proposals[i].score = _score_proposal(
                 proposals[i].hits,
@@ -1843,9 +2383,9 @@ def detect_candidates(
         for other in kept:
             if other.channel != proposal.channel:
                 continue
-            if abs(
-                other.latency_center_samples - proposal.latency_center_samples
-            ) <= max(merge_tol, proposal.latency_tolerance_samples):
+            if _proposals_spatially_close(
+                other, proposal, max(merge_tol, proposal.latency_tolerance_samples)
+            ):
                 corr = abs(
                     _snippet_correlation(other._mean_waveform, proposal._mean_waveform)
                 )
