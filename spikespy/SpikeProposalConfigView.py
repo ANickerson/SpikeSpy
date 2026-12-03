@@ -447,7 +447,7 @@ class SpikeProposalConfigView(QWidget):
         root_layout.addWidget(self.grp_candidates_preview)
 
         # ------------------------------------------------------------------
-        # Scrollable Configuration Body (Simple Quick Settings + Collapsible Advanced)
+        # Scrollable Configuration Body (4-Step Proposal Pipeline)
         # ------------------------------------------------------------------
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -457,16 +457,44 @@ class SpikeProposalConfigView(QWidget):
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(6)
 
+        # Live Pipeline Overview Banner
+        self.lbl_pipeline_summary = QLabel("", scroll_content)
+        self.lbl_pipeline_summary.setWordWrap(True)
+        self.lbl_pipeline_summary.setStyleSheet(
+            "color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; "
+            "border-radius: 5px; padding: 6px 8px; font-size: 11px;"
+        )
+        body_layout.addWidget(self.lbl_pipeline_summary)
+
+        def _make_step_hint(text: str, parent_w: QWidget) -> QLabel:
+            lbl = QLabel(text, parent_w)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(
+                "color: #334155; background: #f8fafc; border-left: 3px solid #94a3b8; "
+                "padding: 4px 7px; font-size: 11px;"
+            )
+            return lbl
+
         # ------------------------------------------------------------------
-        # Quick Settings (Essential day-to-day controls only)
+        # Step 1: Find Spikes on Each Sweep
         # ------------------------------------------------------------------
-        self.grp_quick_settings = QGroupBox("Quick Settings", scroll_content)
-        quick_layout = QVBoxLayout(self.grp_quick_settings)
-        quick_layout.setContentsMargins(8, 8, 8, 8)
-        quick_layout.setSpacing(6)
+        self.sec_step1_detect = _CollapsibleSection(
+            "Step 1: Find Spikes on Each Sweep",
+            subtitle="channels, detector & threshold",
+            parent=scroll_content,
+            expanded=True,
+        )
+        step1_w = self.sec_step1_detect.content
+        step1_layout = self.sec_step1_detect.content_layout
+
+        self.lbl_step1_explain = _make_step_hint(
+            "Scans each sweep on the selected channels and marks candidate spike peaks above threshold.",
+            step1_w,
+        )
+        step1_layout.addWidget(self.lbl_step1_explain)
 
         # Channels row (compact when Auto is enabled; checklist expands when unchecked)
-        self.grp_scan_channels = QWidget(self.grp_quick_settings)
+        self.grp_scan_channels = QWidget(step1_w)
         ch_layout = QVBoxLayout(self.grp_scan_channels)
         ch_layout.setContentsMargins(0, 0, 0, 0)
         ch_layout.setSpacing(4)
@@ -510,109 +538,110 @@ class SpikeProposalConfigView(QWidget):
         )
         self.list_scan_channels.itemChanged.connect(self._on_scan_channel_item_changed)
         ch_layout.addWidget(self.list_scan_channels)
-        quick_layout.addWidget(self.grp_scan_channels)
+        step1_layout.addWidget(self.grp_scan_channels)
 
-        # Core form: Detector, Sensitivity, Min Sweeps, ADS Drift Tracking
-        quick_form = QFormLayout()
-        quick_form.setContentsMargins(0, 0, 0, 0)
-        quick_form.setSpacing(5)
+        # Single-detector controls & explanation
+        step1_form = QFormLayout()
+        step1_form.setContentsMargins(0, 2, 0, 0)
+        step1_form.setSpacing(5)
 
-        self.combo_algorithm = QComboBox(self.grp_quick_settings)
+        self.combo_algorithm = QComboBox(step1_w)
         self._populate_algorithm_combo()
         self.combo_algorithm.setToolTip(
-            "Detection algorithm used to find candidate spikes on each sweep"
+            "Algorithm used to detect candidate spike peaks on each individual sweep"
         )
         self.combo_algorithm.currentIndexChanged.connect(self._on_algorithm_changed)
-        quick_form.addRow("Detector:", self.combo_algorithm)
+        step1_form.addRow("Detector Algorithm:", self.combo_algorithm)
 
-        self.lbl_algo_description = QLabel("", self.grp_quick_settings)
+        self.lbl_algo_description = QLabel("", step1_w)
         self.lbl_algo_description.setWordWrap(True)
-        self.lbl_algo_description.setStyleSheet("color: #64748b; font-size: 11px;")
-        quick_form.addRow("", self.lbl_algo_description)
+        self.lbl_algo_description.setStyleSheet("color: #475569; font-size: 11px;")
+        step1_form.addRow("", self.lbl_algo_description)
 
-        self.lbl_custom_rules_notice = QLabel("", self.grp_quick_settings)
+        self.lbl_custom_rules_notice = QLabel("", step1_w)
         self.lbl_custom_rules_notice.setWordWrap(True)
         self.lbl_custom_rules_notice.setStyleSheet(
             "color: #1e40af; background: #eff6ff; border: 1px solid #bfdbfe; "
             "border-radius: 3px; padding: 3px 6px; font-size: 11px;"
         )
         self.lbl_custom_rules_notice.setVisible(False)
-        quick_form.addRow("", self.lbl_custom_rules_notice)
+        step1_form.addRow("", self.lbl_custom_rules_notice)
 
         self.spin_min_peak_snr = self._make_double_spin(
-            self.grp_quick_settings, 0.5, 50.0, 2, 0.25, " σ"
+            step1_w, 0.5, 50.0, 2, 0.25, " σ"
         )
         self.spin_min_peak_snr.setToolTip(
-            "Peak threshold in noise standard deviations (higher = stricter, lower = more sensitive)"
+            "Peak threshold in noise standard deviations (higher = stricter, lower = catches smaller spikes)"
         )
         self.spin_min_peak_snr.valueChanged.connect(self._on_snr_spin_changed)
-        quick_form.addRow("Sensitivity (Min SNR):", self.spin_min_peak_snr)
+        step1_form.addRow("Peak Threshold (SNR):", self.spin_min_peak_snr)
 
-        self.spin_min_hits = self._make_int_spin(
-            self.grp_quick_settings, 1, 1000, 1, " sweeps"
+        self.spin_blank_ms = self._make_double_spin(
+            step1_w, 0.0, 100.0, 2, 0.5, " ms"
         )
-        self.spin_min_hits.setToolTip(
-            "Minimum number of sweeps a unit must appear on to be proposed"
+        self.spin_blank_ms.setToolTip(
+            "Ignore the first N ms after each stimulus to skip stimulus artifacts"
         )
-        quick_form.addRow("Min Sweeps:", self.spin_min_hits)
+        step1_form.addRow("Artifact Blank:", self.spin_blank_ms)
 
-        quick_layout.addLayout(quick_form)
-
-        # Follow Latency Drift (ADS Tracking) sub-box
-        self.grp_tracking = QWidget(self.grp_quick_settings)
-        track_vbox = QVBoxLayout(self.grp_tracking)
-        track_vbox.setContentsMargins(0, 4, 0, 0)
-        track_vbox.setSpacing(4)
-
-        self.chk_use_tracking = QCheckBox(
-            "Follow Latency Drift (ADS Tracking)", self.grp_tracking
+        self.spin_min_peak_distance_ms = self._make_double_spin(
+            step1_w, 0.1, 100.0, 2, 0.1, " ms"
         )
-        self.chk_use_tracking.setToolTip(
-            "Use the existing sweep-to-sweep tracking algorithm to link spikes whose "
-            "latency drifts across sweeps (e.g. activity-dependent slowing & recovery). "
-            "Uncheck to require fixed latency bands."
+        self.spin_min_peak_distance_ms.setToolTip(
+            "Minimum spacing between two candidate peaks on the same sweep (refractory period)"
         )
-        self.chk_use_tracking.toggled.connect(self._on_use_tracking_toggled)
-        track_vbox.addWidget(self.chk_use_tracking)
-
-        self.tracking_params_row_widget = QWidget(self.grp_tracking)
-        track_row = QHBoxLayout(self.tracking_params_row_widget)
-        track_row.setContentsMargins(18, 0, 0, 0)
-        track_row.setSpacing(8)
-
-        track_row.addWidget(QLabel("Step Window:", self.tracking_params_row_widget))
-        self.spin_tracking_window_ms = self._make_double_spin(
-            self.tracking_params_row_widget, 0.2, 50.0, 1, 0.5, " ms"
+        self.spin_min_peak_distance_ms.valueChanged.connect(
+            self._on_distance_spin_changed
         )
-        self.spin_tracking_window_ms.setToolTip(
-            "Total search window (±half) around the previous sweep's spike latency "
-            "when tracing across sweeps"
-        )
-        self.spin_tracking_window_ms.valueChanged.connect(self._on_config_control_changed)
-        track_row.addWidget(self.spin_tracking_window_ms)
+        step1_form.addRow("Min Peak Spacing:", self.spin_min_peak_distance_ms)
 
-        track_row.addWidget(QLabel("Max Skips:", self.tracking_params_row_widget))
-        self.spin_tracking_max_skips = self._make_int_spin(
-            self.tracking_params_row_widget, 0, 20, 1, ""
-        )
-        self.spin_tracking_max_skips.setToolTip(
-            "Consecutive missed sweeps allowed while tracing a unit"
-        )
-        self.spin_tracking_max_skips.valueChanged.connect(self._on_config_control_changed)
-        track_row.addWidget(self.spin_tracking_max_skips)
-        track_row.addStretch(1)
-        track_vbox.addWidget(self.tracking_params_row_widget)
+        step1_layout.addLayout(step1_form)
 
-        quick_layout.addWidget(self.grp_tracking)
-        body_layout.addWidget(self.grp_quick_settings)
+        # Sub-section 1a: Detector-Specific Parameters & Ensemble (collapsed by default)
+        self.sec_step1_extra = _CollapsibleSection(
+            "Detector-Specific Parameters & Ensemble",
+            subtitle="polarity, MAD/STD, wavelet basis, or combine detectors",
+            parent=step1_w,
+            expanded=False,
+        )
+        self.grp_algorithm = QWidget(self.sec_step1_extra.content)
+        algo_layout = QVBoxLayout(self.grp_algorithm)
+        algo_layout.setContentsMargins(0, 0, 0, 0)
+        algo_layout.setSpacing(6)
 
-        # ------------------------------------------------------------------
-        # Collapsible A: Custom Detector Rules & Harmonization
-        # ------------------------------------------------------------------
+        self.extra_params_widget = QWidget(self.grp_algorithm)
+        self.extra_params_layout = QFormLayout(self.extra_params_widget)
+        self.extra_params_layout.setContentsMargins(0, 0, 0, 0)
+        self.extra_params_layout.setSpacing(4)
+        algo_layout.addWidget(self.extra_params_widget)
+
+        ensemble_row = QHBoxLayout()
+        ensemble_row.setContentsMargins(0, 2, 0, 0)
+        ensemble_row.setSpacing(8)
+        ensemble_lbl = QLabel("Also Run (Ensemble):", self.grp_algorithm)
+        ensemble_lbl.setToolTip(
+            "Check multiple detectors to union their peaks on each sweep before Step 2"
+        )
+        ensemble_row.addWidget(ensemble_lbl)
+        for plugin in SpikeDetectorRegistry.list_detectors():
+            if plugin.name == "template":
+                continue
+            chk = QCheckBox(plugin.display_name, self.grp_algorithm)
+            chk.setProperty("detector_key", plugin.name)
+            chk.toggled.connect(self._on_ensemble_toggled)
+            self.ensemble_checks[plugin.name] = chk
+            ensemble_row.addWidget(chk)
+        ensemble_row.addStretch(1)
+        algo_layout.addLayout(ensemble_row)
+
+        self.sec_step1_extra.content_layout.addWidget(self.grp_algorithm)
+        step1_layout.addWidget(self.sec_step1_extra)
+
+        # Sub-section 1b: Custom Per-Channel / Multi-Rule Override (collapsed by default)
         self.sec_custom_rules = _CollapsibleSection(
-            "Custom Detector Rules & Harmonization",
-            subtitle="optional per-channel peak, template, or wavelet rules",
-            parent=scroll_content,
+            "Multi-Rule / Per-Channel Override",
+            subtitle="optional: combine peak, template-shape, or wavelet rules",
+            parent=step1_w,
             expanded=False,
         )
         self.grp_proposal_items = QWidget(self.sec_custom_rules.content)
@@ -621,8 +650,8 @@ class SpikeProposalConfigView(QWidget):
         items_layout.setSpacing(6)
 
         items_hint = QLabel(
-            "Optional: combine custom peak-crossing (std/mV), template-shape, or wavelet rules. "
-            "When rules are added here, they replace the single Detector above.",
+            "Optional: add per-channel Peak Crossing (std/mV), Template Shape, or Wavelet rules. "
+            "When enabled rules exist here, they replace the single Detector above and harmonize results.",
             self.grp_proposal_items,
         )
         items_hint.setWordWrap(True)
@@ -704,7 +733,7 @@ class SpikeProposalConfigView(QWidget):
             "Use Global Scan Channels", rule_ch_widget
         )
         self.chk_rule_use_global_channels.setToolTip(
-            "When checked, this rule monitors all channels selected in Quick Settings. "
+            "When checked, this rule monitors all channels selected in Step 1. "
             "Uncheck to monitor a custom subset."
         )
         self.chk_rule_use_global_channels.toggled.connect(
@@ -828,53 +857,110 @@ class SpikeProposalConfigView(QWidget):
         items_layout.addLayout(harm_form)
 
         self.sec_custom_rules.content_layout.addWidget(self.grp_proposal_items)
-        body_layout.addWidget(self.sec_custom_rules)
+        step1_layout.addWidget(self.sec_custom_rules)
+
+        body_layout.addWidget(self.sec_step1_detect)
 
         # ------------------------------------------------------------------
-        # Collapsible B: Advanced Detection & Filtering
+        # Step 2: Link Spikes Across Sweeps (ADS Tracking vs. Fixed Band)
         # ------------------------------------------------------------------
-        self.sec_advanced = _CollapsibleSection(
-            "Advanced Detection & Filtering",
-            subtitle="detector tuning, template refinement, jitter & limits",
+        self.sec_step2_link = _CollapsibleSection(
+            "Step 2: Link Spikes Across Sweeps",
+            subtitle="ADS drift tracking vs. fixed latency band",
+            parent=scroll_content,
+            expanded=True,
+        )
+        step2_w = self.sec_step2_link.content
+        step2_layout = self.sec_step2_link.content_layout
+
+        self.chk_use_tracking = QCheckBox(
+            "Follow Latency Drift (ADS Tracking)", step2_w
+        )
+        self.chk_use_tracking.setToolTip(
+            "Checked: trace sweep-by-sweep using the existing tracking algorithm so latency "
+            "drift (activity-dependent slowing & recovery) stays linked as one unit.\n"
+            "Unchecked: group spikes only within a fixed latency band."
+        )
+        self.chk_use_tracking.toggled.connect(self._on_use_tracking_toggled)
+        step2_layout.addWidget(self.chk_use_tracking)
+
+        self.lbl_step2_explain = _make_step_hint("", step2_w)
+        step2_layout.addWidget(self.lbl_step2_explain)
+
+        # ADS Tracking parameters
+        self.tracking_params_row_widget = QWidget(step2_w)
+        track_form = QFormLayout(self.tracking_params_row_widget)
+        track_form.setContentsMargins(0, 0, 0, 0)
+        track_form.setSpacing(4)
+
+        self.spin_tracking_window_ms = self._make_double_spin(
+            self.tracking_params_row_widget, 0.2, 50.0, 1, 0.5, " ms"
+        )
+        self.spin_tracking_window_ms.setToolTip(
+            "Total search window (±half) around the previous sweep's spike latency "
+            "when tracing forward/backward"
+        )
+        self.spin_tracking_window_ms.valueChanged.connect(self._on_config_control_changed)
+        track_form.addRow("Step Search Window:", self.spin_tracking_window_ms)
+
+        self.spin_tracking_max_skips = self._make_int_spin(
+            self.tracking_params_row_widget, 0, 20, 1, " sweeps"
+        )
+        self.spin_tracking_max_skips.setToolTip(
+            "Consecutive missed sweeps allowed before tracing stops"
+        )
+        self.spin_tracking_max_skips.valueChanged.connect(self._on_config_control_changed)
+        track_form.addRow("Max Consecutive Skips:", self.spin_tracking_max_skips)
+        step2_layout.addWidget(self.tracking_params_row_widget)
+
+        # Band & merge tolerances
+        band_form = QFormLayout()
+        band_form.setContentsMargins(0, 0, 0, 0)
+        band_form.setSpacing(4)
+
+        self.spin_tolerance_ms = self._make_double_spin(
+            step2_w, 0.1, 50.0, 2, 0.1, " ms"
+        )
+        self.spin_tolerance_ms.setToolTip(
+            "Fixed-band latency tolerance (±ms) and template refinement search radius"
+        )
+        band_form.addRow("Band Latency Tolerance:", self.spin_tolerance_ms)
+
+        self.spin_merge_tolerance_ms = self._make_double_spin(
+            step2_w, 0.1, 50.0, 2, 0.1, " ms"
+        )
+        self.spin_merge_tolerance_ms.setToolTip(
+            "Tracks closer than this tolerance are merged as duplicates"
+        )
+        band_form.addRow("Duplicate Merge Tolerance:", self.spin_merge_tolerance_ms)
+        step2_layout.addLayout(band_form)
+
+        body_layout.addWidget(self.sec_step2_link)
+
+        # ------------------------------------------------------------------
+        # Step 3: Refine & Recover Missed Sweeps (Template Pass)
+        # ------------------------------------------------------------------
+        self.sec_step3_refine = _CollapsibleSection(
+            "Step 3: Refine & Recover Missed Sweeps",
+            subtitle="optional multi-channel template pass",
             parent=scroll_content,
             expanded=False,
         )
+        self.grp_template_refine = QWidget(self.sec_step3_refine.content)
+        tr_vbox = QVBoxLayout(self.grp_template_refine)
+        tr_vbox.setContentsMargins(0, 0, 0, 0)
+        tr_vbox.setSpacing(6)
 
-        # Detector Parameters & Ensemble
-        self.grp_algorithm = QGroupBox(
-            "Detector Parameters & Ensemble", self.sec_advanced.content
+        tr_vbox.addWidget(
+            _make_step_hint(
+                "Builds a multi-channel average spike template from Step 2's hits and "
+                "re-scans along the track (interpolating across skips) to recover weaker sweeps.",
+                self.grp_template_refine,
+            )
         )
-        algo_layout = QVBoxLayout(self.grp_algorithm)
-        algo_layout.setContentsMargins(8, 8, 8, 8)
-        algo_layout.setSpacing(6)
 
-        ensemble_row = QHBoxLayout()
-        ensemble_row.setSpacing(8)
-        ensemble_row.addWidget(QLabel("Ensemble Detectors:", self.grp_algorithm))
-        for plugin in SpikeDetectorRegistry.list_detectors():
-            if plugin.name == "template":
-                continue
-            chk = QCheckBox(plugin.display_name, self.grp_algorithm)
-            chk.setProperty("detector_key", plugin.name)
-            chk.toggled.connect(self._on_ensemble_toggled)
-            self.ensemble_checks[plugin.name] = chk
-            ensemble_row.addWidget(chk)
-        ensemble_row.addStretch(1)
-        algo_layout.addLayout(ensemble_row)
-
-        self.extra_params_widget = QWidget(self.grp_algorithm)
-        self.extra_params_layout = QFormLayout(self.extra_params_widget)
-        self.extra_params_layout.setContentsMargins(0, 0, 0, 0)
-        self.extra_params_layout.setSpacing(4)
-        algo_layout.addWidget(self.extra_params_widget)
-        self.sec_advanced.content_layout.addWidget(self.grp_algorithm)
-
-        # Multi-Channel Template Refinement
-        self.grp_template_refine = QGroupBox(
-            "Template Refinement", self.sec_advanced.content
-        )
-        tr_form = QFormLayout(self.grp_template_refine)
-        tr_form.setContentsMargins(8, 8, 8, 8)
+        tr_form = QFormLayout()
+        tr_form.setContentsMargins(0, 0, 0, 0)
         tr_form.setSpacing(4)
 
         self.chk_template_refine = QCheckBox(
@@ -890,52 +976,64 @@ class SpikeProposalConfigView(QWidget):
         self.spin_template_corr.setRange(0.05, 1.0)
         self.spin_template_corr.setDecimals(2)
         self.spin_template_corr.setSingleStep(0.05)
+        self.spin_template_corr.setToolTip(
+            "Minimum normalized template correlation (0–1) to accept a recovered sweep"
+        )
         self.spin_template_corr.valueChanged.connect(self._on_config_control_changed)
         tr_form.addRow("Correlation Threshold:", self.spin_template_corr)
 
         self.spin_max_template_sweeps = QSpinBox(self.grp_template_refine)
         self.spin_max_template_sweeps.setRange(10, 100000)
         self.spin_max_template_sweeps.setSingleStep(100)
+        self.spin_max_template_sweeps.setToolTip(
+            "Maximum number of recent sweeps to scan during template refinement"
+        )
         self.spin_max_template_sweeps.valueChanged.connect(
             self._on_config_control_changed
         )
         tr_form.addRow("Max Refine Sweeps:", self.spin_max_template_sweeps)
-        self.sec_advanced.content_layout.addWidget(self.grp_template_refine)
+        tr_vbox.addLayout(tr_form)
 
-        # Clustering & Filtering
-        self.grp_clustering = QGroupBox(
-            "Filtering & Candidate Limits", self.sec_advanced.content
+        self.sec_step3_refine.content_layout.addWidget(self.grp_template_refine)
+        body_layout.addWidget(self.sec_step3_refine)
+
+        # ------------------------------------------------------------------
+        # Step 4: Filter, Deduplicate & Rank Proposals
+        # ------------------------------------------------------------------
+        self.sec_step4_filter = _CollapsibleSection(
+            "Step 4: Filter & Rank Proposals",
+            subtitle="min sweeps, max jitter & candidate limits",
+            parent=scroll_content,
+            expanded=False,
         )
-        cl_form = QFormLayout(self.grp_clustering)
-        cl_form.setContentsMargins(8, 8, 8, 8)
+        # Backward-compatible alias
+        self.sec_advanced = self.sec_step4_filter
+
+        self.grp_clustering = QWidget(self.sec_step4_filter.content)
+        cl_vbox = QVBoxLayout(self.grp_clustering)
+        cl_vbox.setContentsMargins(0, 0, 0, 0)
+        cl_vbox.setSpacing(6)
+
+        cl_vbox.addWidget(
+            _make_step_hint(
+                "Keeps tracks that have enough sweeps and low random jitter (smooth ADS drift "
+                "is allowed when tracking is on), suppresses overlap with accepted units, and "
+                "ranks the strongest candidates.",
+                self.grp_clustering,
+            )
+        )
+
+        cl_form = QFormLayout()
+        cl_form.setContentsMargins(0, 0, 0, 0)
         cl_form.setSpacing(4)
 
-        self.spin_blank_ms = self._make_double_spin(
-            self.grp_clustering, 0.0, 100.0, 2, 0.5, " ms"
+        self.spin_min_hits = self._make_int_spin(
+            self.grp_clustering, 1, 1000, 1, " sweeps"
         )
-        self.spin_blank_ms.setToolTip("Ignore stimulus artifact during the initial blank window")
-        cl_form.addRow("Stimulus Artifact Blank:", self.spin_blank_ms)
-
-        self.spin_min_peak_distance_ms = self._make_double_spin(
-            self.grp_clustering, 0.1, 100.0, 2, 0.1, " ms"
+        self.spin_min_hits.setToolTip(
+            "Minimum number of sweeps a unit must appear on to be proposed"
         )
-        self.spin_min_peak_distance_ms.valueChanged.connect(
-            self._on_distance_spin_changed
-        )
-        cl_form.addRow("Min Peak Distance:", self.spin_min_peak_distance_ms)
-
-        self.spin_tolerance_ms = self._make_double_spin(
-            self.grp_clustering, 0.1, 50.0, 2, 0.1, " ms"
-        )
-        self.spin_tolerance_ms.setToolTip(
-            "Latency tolerance for fixed-band clustering and template refinement"
-        )
-        cl_form.addRow("Band Latency Tolerance:", self.spin_tolerance_ms)
-
-        self.spin_merge_tolerance_ms = self._make_double_spin(
-            self.grp_clustering, 0.1, 50.0, 2, 0.1, " ms"
-        )
-        cl_form.addRow("Merge Tolerance:", self.spin_merge_tolerance_ms)
+        cl_form.addRow("Min Sweeps (Hits):", self.spin_min_hits)
 
         self.spin_max_jitter_ms = self._make_double_spin(
             self.grp_clustering, 0.05, 50.0, 2, 0.1, " ms"
@@ -943,25 +1041,33 @@ class SpikeProposalConfigView(QWidget):
         self.spin_max_jitter_ms.setToolTip(
             "Maximum random latency jitter allowed (smooth ADS drift is excluded when drift tracking is on)"
         )
-        cl_form.addRow("Max Jitter:", self.spin_max_jitter_ms)
+        cl_form.addRow("Max Random Jitter:", self.spin_max_jitter_ms)
 
         self.spin_max_candidates = self._make_int_spin(
             self.grp_clustering, 1, 100, 1, ""
         )
-        cl_form.addRow("Max Candidates:", self.spin_max_candidates)
+        self.spin_max_candidates.setToolTip("Maximum total proposals kept per scan")
+        cl_form.addRow("Max Total Candidates:", self.spin_max_candidates)
 
         self.spin_max_per_channel = self._make_int_spin(
             self.grp_clustering, 1, 50, 1, ""
         )
+        self.spin_max_per_channel.setToolTip("Maximum proposals kept per channel")
         cl_form.addRow("Max Per Channel:", self.spin_max_per_channel)
 
         self.spin_overlap_suppress = self._make_double_spin(
             self.grp_clustering, 0.05, 1.0, 2, 0.05, ""
         )
+        self.spin_overlap_suppress.setToolTip(
+            "Suppress a proposal if more than this fraction of its sweeps already belong to an accepted unit"
+        )
         cl_form.addRow("Accepted Overlap Suppress:", self.spin_overlap_suppress)
 
         self.spin_reactivation_margin = self._make_double_spin(
             self.grp_clustering, 0.0, 1.0, 2, 0.05, ""
+        )
+        self.spin_reactivation_margin.setToolTip(
+            "Score increase required to revive a previously discarded candidate on rescan"
         )
         cl_form.addRow("Reactivation Score Margin:", self.spin_reactivation_margin)
 
@@ -978,21 +1084,34 @@ class SpikeProposalConfigView(QWidget):
         ):
             spin.valueChanged.connect(self._on_config_control_changed)
 
-        self.sec_advanced.content_layout.addWidget(self.grp_clustering)
-        body_layout.addWidget(self.sec_advanced)
+        cl_vbox.addLayout(cl_form)
+        self.sec_step4_filter.content_layout.addWidget(self.grp_clustering)
+        body_layout.addWidget(self.sec_step4_filter)
 
         # ------------------------------------------------------------------
-        # Collapsible C: Live Auto-Scan Timing
+        # Live Auto-Scan Schedule
         # ------------------------------------------------------------------
         self.sec_live_timing = _CollapsibleSection(
-            "Live Auto-Scan Timing",
+            "Live Auto-Scan Schedule",
             subtitle="sweep window, recency & scan interval",
             parent=scroll_content,
             expanded=False,
         )
         self.grp_live_cadence = QWidget(self.sec_live_timing.content)
-        live_form = QFormLayout(self.grp_live_cadence)
-        live_form.setContentsMargins(4, 4, 4, 4)
+        live_vbox = QVBoxLayout(self.grp_live_cadence)
+        live_vbox.setContentsMargins(0, 0, 0, 0)
+        live_vbox.setSpacing(6)
+
+        live_vbox.addWidget(
+            _make_step_hint(
+                "Controls how often and how many recent sweeps are scanned automatically "
+                "while streaming live data.",
+                self.grp_live_cadence,
+            )
+        )
+
+        live_form = QFormLayout()
+        live_form.setContentsMargins(0, 0, 0, 0)
         live_form.setSpacing(4)
 
         self.spin_live_window_sweeps = self._make_int_spin(
@@ -1018,7 +1137,7 @@ class SpikeProposalConfigView(QWidget):
         self.spin_max_scan_sweeps = self._make_int_spin(
             self.grp_live_cadence, 100, 500000, 500, ""
         )
-        live_form.addRow("Max Scan Sweeps:", self.spin_max_scan_sweeps)
+        live_form.addRow("Max Scan Sweeps (Offline):", self.spin_max_scan_sweeps)
 
         for spin in (
             self.spin_live_window_sweeps,
@@ -1029,6 +1148,7 @@ class SpikeProposalConfigView(QWidget):
         ):
             spin.valueChanged.connect(self._on_config_control_changed)
 
+        live_vbox.addLayout(live_form)
         self.sec_live_timing.content_layout.addWidget(self.grp_live_cadence)
         body_layout.addWidget(self.sec_live_timing)
 
@@ -1383,6 +1503,7 @@ class SpikeProposalConfigView(QWidget):
             self._refresh_rule_channel_and_shape_combos()
             self._refresh_proposal_items_list()
             self._update_custom_rules_ui_state(auto_expand=bool(self._proposal_items))
+            self._update_pipeline_explanations()
             self._refresh_candidates_list()
             self._update_status_label()
         finally:
@@ -1408,10 +1529,78 @@ class SpikeProposalConfigView(QWidget):
         self.lbl_custom_rules_notice.setVisible(has_active_rules)
         if has_active_rules:
             self.lbl_custom_rules_notice.setText(
-                f"Using {enabled_count} custom rule(s) below (overrides single Detector above)."
+                f"Step 1 is using {enabled_count} custom rule(s) below (overrides single Detector above)."
             )
         self.combo_algorithm.setEnabled(not has_active_rules)
         self.spin_min_peak_snr.setEnabled(not has_active_rules)
+        self._update_pipeline_explanations()
+
+    def _update_pipeline_explanations(self) -> None:
+        """Keep the 4-step pipeline summary, step explanations, and badges synced."""
+        enabled_rules = [r for r in self._proposal_items if r.enabled]
+        ensemble = [
+            key for key, chk in self.ensemble_checks.items() if chk.isChecked()
+        ]
+        if enabled_rules:
+            agree = int(self.spin_min_rule_agreement.value())
+            step1_short = f"{len(enabled_rules)} custom rule(s)" + (
+                f", ≥{agree} agree" if agree > 1 else ""
+            )
+        elif len(ensemble) > 1:
+            step1_short = f"Ensemble ({' + '.join(ensemble)}, ≥{self.spin_min_peak_snr.value():.2g}σ)"
+        else:
+            algo_label = self.combo_algorithm.currentText() or self._selected_algorithm()
+            step1_short = (
+                f"{algo_label} (≥{self.spin_min_peak_snr.value():.2g}σ, "
+                f"blank {self.spin_blank_ms.value():.1f} ms)"
+            )
+        self.sec_step1_detect.set_badge(f"— {step1_short}")
+
+        use_track = bool(self.chk_use_tracking.isChecked())
+        win_ms = float(self.spin_tracking_window_ms.value())
+        half_ms = win_ms / 2.0
+        skips = int(self.spin_tracking_max_skips.value())
+        tol_ms = float(self.spin_tolerance_ms.value())
+        if use_track:
+            step2_short = f"ADS Trace (±{half_ms:.1f} ms/sweep, ≤{skips} skips)"
+            self.lbl_step2_explain.setText(
+                f"Traces forward & backward sweep-by-sweep using the existing tracking algorithm. "
+                f"Each detected spike updates the next sweep's search window (±{half_ms:.1f} ms/sweep, "
+                f"up to {skips} missed sweep{'s' if skips != 1 else ''}), so activity-dependent slowing "
+                f"(ADS) and recovery stay linked as one unit."
+            )
+        else:
+            step2_short = f"Fixed Band (±{tol_ms:.2f} ms)"
+            self.lbl_step2_explain.setText(
+                f"Groups peaks that recur within a fixed ±{tol_ms:.2f} ms latency window across sweeps. "
+                f"Does not follow latency drift — enable ADS Tracking above if units slow down across sweeps."
+            )
+        self.sec_step2_link.set_badge(f"— {step2_short}")
+
+        refine_on = bool(self.chk_template_refine.isChecked())
+        corr = float(self.spin_template_corr.value())
+        step3_short = f"Template (corr ≥ {corr:.2f})" if refine_on else "Off"
+        self.sec_step3_refine.set_badge(f"— {step3_short}")
+        self.spin_template_corr.setEnabled(refine_on)
+        self.spin_max_template_sweeps.setEnabled(refine_on)
+
+        min_hits = int(self.spin_min_hits.value())
+        max_jit = float(self.spin_max_jitter_ms.value())
+        max_cand = int(self.spin_max_candidates.value())
+        step4_short = f"≥{min_hits} sweeps, ≤{max_jit:.1f} ms jitter, max {max_cand}"
+        self.sec_step4_filter.set_badge(f"— {step4_short}")
+
+        iv_s = float(self.spin_scan_interval_ms.value()) / 1000.0
+        live_win = int(self.spin_live_window_sweeps.value())
+        self.sec_live_timing.set_badge(f"— every {iv_s:.1f} s, last {live_win} sweeps")
+
+        self.lbl_pipeline_summary.setText(
+            f"<b>Pipeline:</b> "
+            f"<b>1. Detect:</b> {step1_short} &rarr; "
+            f"<b>2. Link:</b> {step2_short} &rarr; "
+            f"<b>3. Refine:</b> {step3_short} &rarr; "
+            f"<b>4. Filter:</b> {step4_short}"
+        )
 
     def _selected_scan_channels(self) -> List[str]:
         if self.chk_scan_use_active_channels.isChecked():
@@ -2068,6 +2257,7 @@ class SpikeProposalConfigView(QWidget):
         }
 
     def _push_config_to_state(self) -> None:
+        self._update_pipeline_explanations()
         if self.state is None:
             return
         kwargs = self._collect_config_kwargs()

@@ -215,10 +215,24 @@ def test_simplified_proposal_config_view_progressive_disclosure_and_tracking_con
     view = SpikeProposalConfigView(state=state)
     qtbot.addWidget(view)
 
-    # Advanced sections start collapsed so the initial screen is clean and simple
+    # Steps 1 & 2 are open by default; secondary/advanced steps start collapsed with live badges
+    assert view.sec_step1_detect.is_expanded()
+    assert view.sec_step2_link.is_expanded()
+    assert not view.sec_step1_extra.is_expanded()
     assert not view.sec_custom_rules.is_expanded()
+    assert not view.sec_step3_refine.is_expanded()
+    assert not view.sec_step4_filter.is_expanded()
     assert not view.sec_advanced.is_expanded()
     assert not view.sec_live_timing.is_expanded()
+
+    # Pipeline overview banner explains all 4 steps live
+    summary = view.lbl_pipeline_summary.text()
+    assert "1. Detect:" in summary
+    assert "2. Link:" in summary
+    assert "ADS Trace" in summary
+    assert "3. Refine:" in summary
+    assert "4. Filter:" in summary
+    assert "activity-dependent slowing" in view.lbl_step2_explain.text()
 
     # Channel checklist stays tucked away while Auto is enabled, and reveals when unchecked
     assert view.chk_scan_use_active_channels.isChecked()
@@ -228,7 +242,7 @@ def test_simplified_proposal_config_view_progressive_disclosure_and_tracking_con
     view.chk_scan_use_active_channels.setChecked(True)
     assert view.list_scan_channels.isHidden()
 
-    # Tracking (ADS) controls are in Quick Settings and sync bidirectionally
+    # Tracking (ADS) controls are in Step 2 and sync bidirectionally
     assert view.chk_use_tracking.isChecked() is True
     assert view.spin_tracking_window_ms.value() == pytest.approx(4.0)
     assert view.spin_tracking_max_skips.value() == 2
@@ -241,6 +255,8 @@ def test_simplified_proposal_config_view_progressive_disclosure_and_tracking_con
     view.chk_use_tracking.setChecked(False)
     assert state.candidate_config.use_tracking is False
     assert not view.tracking_params_row_widget.isEnabled()
+    assert "Fixed Band" in view.lbl_pipeline_summary.text()
+    assert "Does not follow latency drift" in view.lbl_step2_explain.text()
 
     # ADS preset restores tracking and applies tuned values
     assert "ADS / Drift Tracking (C-Fibre)" in PROPOSAL_PRESETS
