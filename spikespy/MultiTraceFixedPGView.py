@@ -331,7 +331,9 @@ class MultiTraceFixedPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWind
         if hasattr(self, "channel_bar") and self.channel_bar is not None:
             self.channel_bar.setState(state)
         if self.state is None:
+            self._disconnect_nav_state()
             return
+        self._connect_nav_state(state)
 
         self._connect_state(self.state.onStimNoChange, self._on_stim_no_change)
         self._connect_state(self.state.onUnitChange, self._on_unit_change)

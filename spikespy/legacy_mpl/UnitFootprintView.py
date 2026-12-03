@@ -217,6 +217,8 @@ class UnitFootprintView(LiveFrameConsumerMixin, QMainWindow):
 
     def setState(self, state: ViewerState):
         self.state = state
+        from ..helpers import connect_mpl_nav_state
+        connect_mpl_nav_state(self, state, "matplotlib_toolbar")
         if hasattr(self, "channel_bar"):
             self.channel_bar.setState(state)
         if self.state is not None:

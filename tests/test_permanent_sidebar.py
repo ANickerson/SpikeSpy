@@ -37,19 +37,31 @@ def test_permanent_sidebar_initial_state(qtbot, sidebar_state):
     mdi.show()
     qtbot.wait(20)
 
-    # Expanded by default on the left with all 4 permanent panels
+    # Expanded by default on the left with all 7 permanent sub-panels
     assert mdi.is_sidebar_collapsed() is False
-    assert len(mdi._permanent_sidebar_docks) == 4
+    assert len(mdi._permanent_sidebar_docks) == 7
 
     widget_types = [type(dw.widget()) for dw in mdi._permanent_sidebar_docks]
     assert widget_types == [
+        ViewSettingsPanel,
+        ViewSettingsPanel,
+        ViewSettingsPanel,
         ViewSettingsPanel,
         ActiveUnitInfoView,
         SharedChannelPanel,
         NeoSettingsView,
     ]
+    assert [sp.current_page for sp in mdi._sidebar_settings_panels] == [
+        "view",
+        "channels",
+        "nav",
+        "stream",
+    ]
+    for sp in mdi._sidebar_settings_panels:
+        assert sp.page_bar.isVisible() is False
+    assert mdi.stream_settings_panel.header_frame.isVisible() is False
 
-    # All 4 share the same left dock area and are non-closable + pinnable
+    # All 7 share the same left dock area and are non-closable + pinnable
     areas = {dw.dockAreaWidget() for dw in mdi._permanent_sidebar_docks}
     assert len(areas) == 1
     area = next(iter(areas))
@@ -81,7 +93,7 @@ def test_permanent_sidebar_survives_closing_all_windows(qtbot, sidebar_state):
             mdi.dock_manager.removeDockWidget(dw)
     qtbot.wait(20)
 
-    # All 4 permanent sidebar docks remain docked and open
+    # All permanent sidebar docks remain docked and open
     remaining = mdi.dock_manager.dockWidgets()
     for dw in mdi._permanent_sidebar_docks:
         assert dw in remaining
@@ -116,19 +128,21 @@ def test_permanent_sidebar_collapse_expand_and_focus_respect(qtbot, sidebar_stat
     assert mdi.is_sidebar_collapsed() is True
     left_rail = mdi.dock_manager.autoHideSideBar(QtAds.SideBarLeft)
     assert left_rail is not None
-    assert left_rail.count() == 4
+    assert left_rail.count() == 7
 
-    # Clicking/selecting a workspace view updates settings_panel without un-collapsing the sidebar
+    # Clicking/selecting a workspace view updates all sidebar settings sub-panels without un-collapsing
     notify_view_selected(st, ensure_panel_visible=True)
     qtbot.wait(20)
     assert mdi.settings_panel.active_view is st
+    assert mdi.channels_settings_panel.active_view is st
+    assert mdi.nav_settings_panel.active_view is st
     assert mdi.is_sidebar_collapsed() is True
 
-    # Closing all workspace windows while collapsed still keeps all 4 tabs in the left rail
+    # Closing all workspace windows while collapsed still keeps all 7 tabs in the left rail
     mdi.clear_dock_area()
     qtbot.wait(20)
     assert mdi.is_sidebar_collapsed() is True
-    assert mdi.dock_manager.autoHideSideBar(QtAds.SideBarLeft).count() == 4
+    assert mdi.dock_manager.autoHideSideBar(QtAds.SideBarLeft).count() == 7
 
     # Expand back into a single shared left dock area
     assert mdi.toggle_sidebar_collapsed() is False
@@ -147,6 +161,9 @@ def test_permanent_sidebar_open_helpers_and_layouts_no_duplicates(qtbot, sidebar
     qtbot.wait(20)
 
     assert mdi.open_or_show_view_settings_panel() is mdi.settings_panel
+    assert mdi.open_or_show_channels_settings_panel() is mdi.channels_settings_panel
+    assert mdi.open_or_show_nav_settings_panel() is mdi.nav_settings_panel
+    assert mdi.open_or_show_stream_settings_panel() is mdi.stream_settings_panel
     assert mdi.open_or_show_active_unit_info() is mdi.active_unit_info_panel
     assert mdi.open_or_show_shared_channel_panel() is mdi.shared_channel_panel
     assert mdi.open_or_show_neo_settings() is mdi.neo_settings_panel
@@ -173,9 +190,15 @@ def test_permanent_sidebar_open_helpers_and_layouts_no_duplicates(qtbot, sidebar
     mdi.clear_dock_area()
     assert mdi.load_perspective("SidebarTestPerspective") is True
     qtbot.wait(20)
-    for cls in (ViewSettingsPanel, ActiveUnitInfoView, SharedChannelPanel, NeoSettingsView):
+    expected_counts = {
+        ViewSettingsPanel: 4,
+        ActiveUnitInfoView: 1,
+        SharedChannelPanel: 1,
+        NeoSettingsView: 1,
+    }
+    for cls, expected in expected_counts.items():
         matches = [
             dw for dw in mdi.dock_manager.dockWidgetsMap().values()
             if isinstance(dw.widget(), cls)
         ]
-        assert len(matches) == 1
+        assert len(matches) == expected

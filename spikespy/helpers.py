@@ -291,9 +291,19 @@ def notify_view_selected(view_or_child, ensure_panel_visible: bool = True):
             except RuntimeError:
                 pass
 
-        for sp in list(getattr(mdi, "extra_settings_panels", [])):
-            if sp is None or not _qt_is_valid(sp):
+        extra_panels = []
+        seen_panels = set()
+        if hasattr(mdi, "settings_panel") and mdi.settings_panel is not None:
+            seen_panels.add(id(mdi.settings_panel))
+        for sp in list(getattr(mdi, "_sidebar_settings_panels", [])) + list(
+            getattr(mdi, "extra_settings_panels", [])
+        ):
+            if sp is None or id(sp) in seen_panels or not _qt_is_valid(sp):
                 continue
+            seen_panels.add(id(sp))
+            extra_panels.append(sp)
+
+        for sp in extra_panels:
             try:
                 if hasattr(sp, "refresh_target_views"):
                     sp.refresh_target_views()
@@ -309,3 +319,85 @@ def notify_view_selected(view_or_child, ensure_panel_visible: bool = True):
                         sp.setActiveView(sp_resolved)
             except RuntimeError:
                 pass
+
+
+def normalize_nav_mode(mode: str) -> str:
+    """Normalize a navigation / mouse mode string to '', 'pan', or 'zoom'."""
+    normalized = (mode or "").lower().strip()
+    if normalized in ("pan", "panmode"):
+        return "pan"
+    if normalized in ("zoom", "zoommode", "rect", "rectmode"):
+        return "zoom"
+    return ""
+
+
+def apply_nav_mode_to_mpl_toolbar(tb, mode: str) -> None:
+    """Apply a normalized navigation mode ('', 'pan', 'zoom') to a Matplotlib NavigationToolbar2QT."""
+    if tb is None:
+        return
+    normalized = normalize_nav_mode(mode)
+    current_tb_mode = str(getattr(tb, "mode", "") or "").lower()
+    try:
+        if normalized == "pan":
+            if "pan" not in current_tb_mode and hasattr(tb, "pan"):
+                tb.pan()
+        elif normalized == "zoom":
+            if "zoom" not in current_tb_mode and hasattr(tb, "zoom"):
+                tb.zoom()
+        else:
+            if "pan" in current_tb_mode and hasattr(tb, "pan"):
+                tb.pan()
+            elif "zoom" in current_tb_mode and hasattr(tb, "zoom"):
+                tb.zoom()
+    except Exception:
+        pass
+
+
+def connect_mpl_nav_state(
+    view, state, toolbar_attr: str = "matplotlib_toolbar"
+) -> None:
+    """Connect a Matplotlib view's toolbar to ViewerState.onNavModeChanged and apply current mode."""
+    from PySide6.QtCore import QObject
+
+    prev = getattr(view, "_mpl_nav_state_conn", None)
+    if prev is not None:
+        sig, slot = prev
+        try:
+            sig.disconnect(slot)
+        except Exception:
+            pass
+        view._mpl_nav_state_conn = None
+
+    if state is None or not hasattr(state, "onNavModeChanged"):
+        return
+
+    def _on_mode_changed(mode: str):
+        try:
+            tb = getattr(view, toolbar_attr, None)
+            if tb is not None:
+                apply_nav_mode_to_mpl_toolbar(tb, mode)
+        except RuntimeError:
+            pass
+
+    def _disconnect(*_args):
+        conn = getattr(view, "_mpl_nav_state_conn", None)
+        if conn is not None:
+            sig, slot = conn
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+            view._mpl_nav_state_conn = None
+
+    state.onNavModeChanged.connect(_on_mode_changed)
+    view._mpl_nav_state_conn = (state.onNavModeChanged, _on_mode_changed)
+    if isinstance(view, QObject) and not getattr(view, "_mpl_nav_destroy_hooked", False):
+        view._mpl_nav_destroy_hooked = True
+        try:
+            view.destroyed.connect(_disconnect)
+        except Exception:
+            pass
+
+    if hasattr(state, "get_nav_mode"):
+        _on_mode_changed(state.get_nav_mode())
+

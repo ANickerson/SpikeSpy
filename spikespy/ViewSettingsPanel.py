@@ -53,6 +53,7 @@ class ViewSettingsPanel(QWidget):
         state=None,
         initial_page: str = "view",
         pinned_view: Optional[QWidget] = None,
+        show_page_bar: bool = False,
     ):
         super().__init__(parent)
         self.state = state
@@ -61,6 +62,7 @@ class ViewSettingsPanel(QWidget):
         self._current_view_connections = []
         self._block_updates = False
         self._syncing_streaming = False
+        self._show_page_bar: bool = bool(show_page_bar)
         self._current_page: str = (
             initial_page if initial_page in self._VALID_PAGES else "view"
         )
@@ -76,6 +78,7 @@ class ViewSettingsPanel(QWidget):
 
         # 1. Header with Selected Window Name & Target Pinning Controls
         header_frame = QFrame(self)
+        self.header_frame = header_frame
         header_frame.setFrameShape(QFrame.StyledPanel)
         header_frame.setStyleSheet(
             "background: #eef2f7; border-radius: 4px; padding: 4px;"
@@ -199,6 +202,8 @@ class ViewSettingsPanel(QWidget):
                 self._page_shortcuts.append(sc)
 
         main_layout.addWidget(self.page_bar)
+        self.page_bar.setVisible(self._show_page_bar)
+        self._update_subpanel_chrome()
 
         # 2. Scroll area containing paginated settings editors
         self.scroll = QScrollArea(self)
@@ -1029,6 +1034,20 @@ class ViewSettingsPanel(QWidget):
     def get_settings_page(self) -> str:
         return self._current_page
 
+    def _update_subpanel_chrome(self):
+        """Tailor header chrome for dedicated dockable sub-panels (when page_bar is hidden)."""
+        if not hasattr(self, "header_frame"):
+            return
+        if self._show_page_bar:
+            self.header_frame.setVisible(True)
+            if hasattr(self, "chk_hide_top_bars"):
+                self.chk_hide_top_bars.setVisible(True)
+            return
+        is_global_stream = self._current_page == "stream"
+        self.header_frame.setVisible(not is_global_stream)
+        if hasattr(self, "chk_hide_top_bars"):
+            self.chk_hide_top_bars.setVisible(self._current_page in ("view", "all"))
+
     def set_settings_page(self, page_key: str):
         if page_key not in self._VALID_PAGES:
             return
@@ -1038,6 +1057,7 @@ class ViewSettingsPanel(QWidget):
         if btn is not None:
             with QSignalBlocker(btn):
                 btn.setChecked(True)
+        self._update_subpanel_chrome()
         self._update_page_visibility()
         if changed:
             self.pageChanged.emit(page_key)
@@ -1491,6 +1511,11 @@ class ViewSettingsPanel(QWidget):
         if hasattr(self.state, "onHideViewTopBarsChanged"):
             self._state_connections.append((self.state.onHideViewTopBarsChanged, self._on_hide_top_bars_state_changed))
             self.state.onHideViewTopBarsChanged.connect(self._on_hide_top_bars_state_changed)
+        if hasattr(self.state, "onNavModeChanged"):
+            self._state_connections.append((self.state.onNavModeChanged, self._on_view_nav_mode_changed))
+            self.state.onNavModeChanged.connect(self._on_view_nav_mode_changed)
+            if hasattr(self.state, "get_nav_mode"):
+                self._on_view_nav_mode_changed(self.state.get_nav_mode())
         if hasattr(self.state, "onChannelGroupsChanged"):
             self._state_connections.append((self.state.onChannelGroupsChanged, self._refresh_channel_combo))
             self.state.onChannelGroupsChanged.connect(self._refresh_channel_combo)
@@ -2914,27 +2939,26 @@ class ViewSettingsPanel(QWidget):
             self._block_updates = False
 
     def _on_nav_mode_btn_clicked(self, mode: str):
-        if self._block_updates or not self._is_view_alive(self.active_view):
+        if self._block_updates:
             return
-        if hasattr(self.active_view, "set_nav_mode") and callable(
-            getattr(self.active_view, "set_nav_mode")
-        ):
-            self.active_view.set_nav_mode(mode)
-        elif (
-            hasattr(self.active_view, "matplotlib_toolbar")
-            and self.active_view.matplotlib_toolbar is not None
-        ):
-            tb = self.active_view.matplotlib_toolbar
-            current_tb_mode = getattr(tb, "mode", "").lower()
-            if mode == "pan" and "pan" not in current_tb_mode:
-                tb.pan()
-            elif mode == "zoom" and "zoom" not in current_tb_mode:
-                tb.zoom()
-            elif mode == "" and current_tb_mode != "":
-                if "pan" in current_tb_mode:
-                    tb.pan()
-                elif "zoom" in current_tb_mode:
-                    tb.zoom()
+        if self.state is not None and hasattr(self.state, "set_nav_mode"):
+            self.state.set_nav_mode(mode)
+        if self._is_view_alive(self.active_view):
+            if hasattr(self.active_view, "set_nav_mode") and callable(
+                getattr(self.active_view, "set_nav_mode")
+            ):
+                if getattr(self.active_view, "get_nav_mode", lambda: None)() != (
+                    self.state.get_nav_mode()
+                    if self.state is not None and hasattr(self.state, "get_nav_mode")
+                    else mode
+                ):
+                    self.active_view.set_nav_mode(mode)
+            elif (
+                hasattr(self.active_view, "matplotlib_toolbar")
+                and self.active_view.matplotlib_toolbar is not None
+            ):
+                from .helpers import apply_nav_mode_to_mpl_toolbar
+                apply_nav_mode_to_mpl_toolbar(self.active_view.matplotlib_toolbar, mode)
         self.settingsChanged.emit()
 
     def _on_apply_limits_clicked(self):

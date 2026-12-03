@@ -202,3 +202,116 @@ def test_view_settings_panel_reset_button(qtbot, synthetic_state):
     # View range should be restored to full sweep range (> 0.05s)
     new_x = fixed_view.get_view_range()[0]
     assert new_x[1] > 0.05
+
+
+def test_app_bar_mouse_mode_applies_across_all_views(qtbot, synthetic_state):
+    """
+    Verify that the top app bar Mouse Mode controls (Select / Pan / Zoom) apply
+    globally across all open PyQtGraph views, ChannelGroupContainer views,
+    legacy Matplotlib views, and newly created views, and stay synced with
+    ViewSettingsPanel and per-view mode changes.
+    """
+    from spikespy.SpikeSpy import MdiView
+    from spikespy.container_view_state import ContainerViewerState
+    from spikespy.legacy_mpl.MultiTraceFixedView import MultiTraceFixedView
+
+    mdi = MdiView(state=synthetic_state)
+    qtbot.addWidget(mdi)
+    mdi.show()
+
+    # App bar buttons exist and default to Select ("")
+    assert mdi.btn_mouse_select.isChecked()
+    assert not mdi.btn_mouse_pan.isChecked()
+    assert not mdi.btn_mouse_zoom.isChecked()
+    assert synthetic_state.get_nav_mode() == ""
+
+    mt_view = MultiTracePGView(state=synthetic_state)
+    st_view = SingleTracePGView(state=synthetic_state)
+    unit_view = UnitPGView(state=synthetic_state)
+    container_state = ContainerViewerState(synthetic_state)
+    container_child = MultiTraceFixedPGView(state=container_state)
+    mpl_view = MultiTraceFixedView(state=synthetic_state)
+    panel = ViewSettingsPanel(state=synthetic_state)
+
+    for w in (mt_view, st_view, unit_view, container_child, mpl_view, panel):
+        qtbot.addWidget(w)
+        w.show()
+
+    panel.setActiveView(mt_view)
+
+    # Switch to Pan from the top app bar -> applies to all views
+    mdi.btn_mouse_pan.click()
+    assert synthetic_state.get_nav_mode() == "pan"
+    assert mdi.btn_mouse_pan.isChecked()
+    assert panel.btn_nav_pan.isChecked()
+    for v in (mt_view, st_view, unit_view, container_child):
+        assert v.get_nav_mode() == "pan"
+        plot = v.get_primary_nav_plot()
+        assert plot.vb.state["mouseMode"] == pg.ViewBox.PanMode
+        assert plot.vb.state["mouseEnabled"] == [True, True]
+        assert plot.vb.cursor().shape() == Qt.OpenHandCursor
+    assert "pan" in str(mpl_view.matplotlib_toolbar.mode).lower()
+
+    # Switch to Zoom from the top app bar -> applies to all views
+    mdi.btn_mouse_zoom.click()
+    assert synthetic_state.get_nav_mode() == "zoom"
+    assert mdi.btn_mouse_zoom.isChecked()
+    assert panel.btn_nav_zoom.isChecked()
+    for v in (mt_view, st_view, unit_view, container_child):
+        assert v.get_nav_mode() == "zoom"
+        plot = v.get_primary_nav_plot()
+        assert plot.vb.state["mouseMode"] == pg.ViewBox.RectMode
+        assert plot.vb.state["mouseEnabled"] == [True, True]
+        assert plot.vb.cursor().shape() == Qt.CrossCursor
+    assert "zoom" in str(mpl_view.matplotlib_toolbar.mode).lower()
+
+    # Newly created views inherit the active global mode ("zoom")
+    late_view = SingleTracePGView(state=synthetic_state)
+    qtbot.addWidget(late_view)
+    late_view.show()
+    assert late_view.get_nav_mode() == "zoom"
+    assert late_view.get_primary_nav_plot().vb.state["mouseMode"] == pg.ViewBox.RectMode
+
+    # Changing mode via a single view or ViewSettingsPanel syncs back to app bar & all views
+    st_view.set_nav_mode("pan")
+    assert synthetic_state.get_nav_mode() == "pan"
+    assert mdi.btn_mouse_pan.isChecked()
+    assert late_view.get_nav_mode() == "pan"
+    assert mt_view.get_nav_mode() == "pan"
+
+    # Switch back to Select from the top app bar -> restores normal selection across all views
+    mdi.btn_mouse_select.click()
+    assert synthetic_state.get_nav_mode() == ""
+    assert mdi.btn_mouse_select.isChecked()
+    assert panel.btn_nav_normal.isChecked()
+    for v in (mt_view, st_view, unit_view, container_child, late_view):
+        assert v.get_nav_mode() == ""
+        assert not v.is_nav_active()
+        plot = v.get_primary_nav_plot()
+        assert plot.vb.state["mouseEnabled"] == [False, False]
+        assert plot.vb.cursor().shape() == Qt.ArrowCursor
+    assert str(mpl_view.matplotlib_toolbar.mode) == ""
+
+
+def test_app_bar_reset_resets_active_view(qtbot, synthetic_state):
+    """Verify the top app bar Reset button resets the active view's range."""
+    from spikespy.SpikeSpy import MdiView
+
+    mdi = MdiView(state=synthetic_state)
+    qtbot.addWidget(mdi)
+    mdi.show()
+
+    fixed_view = MultiTraceFixedPGView(state=synthetic_state)
+    qtbot.addWidget(fixed_view)
+    fixed_view.show()
+    mdi.settings_panel.setActiveView(fixed_view)
+
+    fixed_view.set_view_range(x_range=(0.01, 0.02))
+    cur_x = fixed_view.get_view_range()[0]
+    assert np.isclose(cur_x[0], 0.01, atol=1e-3)
+    assert np.isclose(cur_x[1], 0.02, atol=1e-3)
+
+    mdi.btn_mouse_reset.click()
+    new_x = fixed_view.get_view_range()[0]
+    assert new_x[1] > 0.05
+

@@ -735,6 +735,7 @@ class ViewerState(QObject):
     onLiveConfigChanged = Signal()
     onChannelRolesChanged = Signal()
     onLiveTelemetryChanged = Signal(dict)
+    onNavModeChanged = Signal(str)
 
     @staticmethod
     def _default_visual_settings() -> Dict[str, Any]:
@@ -817,6 +818,7 @@ class ViewerState(QObject):
         self.auto_switch_unit_channel: bool = False
         self.hide_view_top_bars: bool = False
         self.offline_mode: bool = False
+        self.nav_mode: str = ""  # "", "pan", "zoom"
         self._live_erp_buffer: Optional[LiveERPBuffer] = None
         # Store live sweeps in memory-mapped temp files instead of RAM
         self.live_disk_cache: bool = True
@@ -1800,6 +1802,24 @@ class ViewerState(QObject):
 
     def is_offline_mode(self) -> bool:
         return self.get_offline_mode()
+
+    @staticmethod
+    def normalize_nav_mode(mode: str) -> str:
+        normalized = (mode or "").lower().strip()
+        if normalized in ("pan", "panmode"):
+            return "pan"
+        if normalized in ("zoom", "zoommode", "rect", "rectmode"):
+            return "zoom"
+        return ""
+
+    def set_nav_mode(self, mode: str):
+        normalized = self.normalize_nav_mode(mode)
+        if getattr(self, "nav_mode", "") != normalized:
+            self.nav_mode = normalized
+            self.onNavModeChanged.emit(self.nav_mode)
+
+    def get_nav_mode(self) -> str:
+        return getattr(self, "nav_mode", "")
 
     def get_multichannel_erp(
         self, channel_names: List[str] = None, combine_mode: str = "mean"

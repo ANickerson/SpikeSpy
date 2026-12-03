@@ -479,7 +479,7 @@ def test_layout_presets_and_named_perspectives(qtbot, mock_multichannel_state):
         if not spy._is_permanent_sidebar_dock(dw)
     ]
     assert len(workspace_docks) == 0
-    assert len(spy._permanent_sidebar_docks) == 4
+    assert len(spy._permanent_sidebar_docks) == 7
 
     ok = spy.load_perspective("MyNamedPerspective")
     assert ok is True

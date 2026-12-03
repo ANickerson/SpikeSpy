@@ -297,6 +297,7 @@ class UnitFootprintPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow
         self.state = state
         if hasattr(self, "channel_bar"):
             self.channel_bar.setState(state)
+        self._connect_nav_state(state)
         if self.state is not None:
             if hasattr(self.state, "onUnitChange"):
                 self._connect_state(self.state.onUnitChange, self._on_unit_change)
@@ -559,6 +560,7 @@ class UnitFootprintPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow
         self.lag_scatter = lag_scatter
         self.trend_line = trend_line
         self.bar_plot = bar_plot
+        self._apply_nav_mode_to_plots()
 
     def _ensure_bars(self, n_ch: int):
         while len(self.bars) > n_ch:
@@ -748,6 +750,7 @@ class UnitFootprintPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow
             self._grid_items.append((plot, img_item, zero_line, mean_curve, lag_scatter))
             if col != 0:
                 plot.getAxis("left").setStyle(showValues=False)
+        self._apply_nav_mode_to_plots()
 
     def _plot_multi_unit_grid(self):
         units = [

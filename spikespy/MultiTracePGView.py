@@ -1369,6 +1369,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             except Exception:
                 pass
         self.main_plot.vb.sigRangeChanged.connect(self._on_view_range_changed)
+        self._apply_nav_mode_to_plots()
         self.plotsChanged.emit()
 
     def add_channel_to_display(self, channel_name: str):
@@ -2212,7 +2213,9 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         if hasattr(self, "channel_bar") and self.channel_bar is not None:
             self.channel_bar.setState(state)
         if self.state is None:
+            self._disconnect_nav_state()
             return
+        self._connect_nav_state(state)
         self._on_channel_change()
 
         # Register with background task manager
@@ -3628,6 +3631,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self.right_plots[spec["key"]] = p
 
         self._last_summary_keys = tuple(self.summary_panels.keys())
+        self._apply_nav_mode_to_plots()
         self.plotsChanged.emit()
 
     # --- PolyLine Selection and Peak Tracking ---
@@ -3646,7 +3650,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         else:
             self.selector_points = []
             self.main_plot.setCursor(Qt.ArrowCursor)
-            self.main_plot.vb.setMouseEnabled(x=True, y=True)
+            self._apply_nav_mode_to_plots()
             self._redraw_selector()
             self.dialogPolySelect.hide()
 

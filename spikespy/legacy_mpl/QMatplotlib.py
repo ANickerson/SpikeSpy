@@ -7,7 +7,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvas, NavigationToolbar2QT
 
 from ..ViewerState import ViewerState
 from ..live_orchestrator import LiveFrameConsumerMixin
-from ..helpers import notify_view_selected
+from ..helpers import connect_mpl_nav_state, notify_view_selected
 
 
 class QMatplotlib(LiveFrameConsumerMixin, QMainWindow):
@@ -47,6 +47,8 @@ class QMatplotlib(LiveFrameConsumerMixin, QMainWindow):
         if include_matplotlib_toolbar:
             self.matplotlib_toolbar = NavigationToolbar2QT(self.canvas, self)
             self.addToolBar(self.matplotlib_toolbar)
+            if getattr(self, "state", None) is not None:
+                connect_mpl_nav_state(self, self.state, "matplotlib_toolbar")
 
         # Create a toolbar
         toolbar = self.create_toolbar()
@@ -57,6 +59,7 @@ class QMatplotlib(LiveFrameConsumerMixin, QMainWindow):
 
     def setState(self, state: ViewerState):
         self.state: ViewerState = state
+        connect_mpl_nav_state(self, state, "matplotlib_toolbar")
         self.state.onUnitChange.connect(self.onUnitChange)
         self.state.onUnitGroupChange.connect(self.onUnitGroupChange)
         # Static file loads are processed through the same orchestrator

@@ -1,18 +1,25 @@
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 from PySide6.QtCore import Qt, QObject
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QToolBar
 import pyqtgraph as pg
 
+from .helpers import (
+    apply_nav_mode_to_mpl_toolbar,
+    connect_mpl_nav_state,
+    normalize_nav_mode,
+)
+
 
 class PGNavigationMixin:
     """
     Mixin for PyQtGraph visualizer views providing Matplotlib-like
-    navigation modes (Normal, Pan, Zoom to Rectangle) and coordinate range access.
+    navigation modes (Normal/Select, Pan, Zoom to Rectangle) and coordinate range access.
     """
 
     nav_mode: str = ""  # "", "pan", "zoom"
     _nav_mode_callbacks: Optional[List[Callable[[str], None]]] = None
+    _nav_state_conn: Optional[Tuple[Any, Any]] = None
     _action_pan: Optional[QAction] = None
     _action_zoom: Optional[QAction] = None
     _action_reset: Optional[QAction] = None
@@ -21,9 +28,50 @@ class PGNavigationMixin:
         """Initialize navigation mode and optionally attach navigation actions to a toolbar."""
         self.nav_mode = ""
         self._nav_mode_callbacks = []
+        self._nav_state_conn = None
         if toolbar is not None:
             self.add_navigation_actions(toolbar)
-        self.set_nav_mode("")
+        state = getattr(self, "state", None)
+        if state is not None and hasattr(state, "onNavModeChanged"):
+            self._connect_nav_state(state)
+        else:
+            self._apply_nav_mode("")
+
+    def _connect_nav_state(self, state: Any):
+        """Connect this view to the global ViewerState.onNavModeChanged signal."""
+        self._disconnect_nav_state()
+        if state is None or not hasattr(state, "onNavModeChanged"):
+            self._apply_nav_mode(getattr(self, "nav_mode", ""))
+            return
+
+        state.onNavModeChanged.connect(self._on_state_nav_mode_changed)
+        self._nav_state_conn = (state.onNavModeChanged, self._on_state_nav_mode_changed)
+
+        if isinstance(self, QObject) and not getattr(self, "_nav_destroy_hooked", False):
+            self._nav_destroy_hooked = True
+            try:
+                self.destroyed.connect(self._disconnect_nav_state)
+            except Exception:
+                pass
+
+        if hasattr(state, "get_nav_mode"):
+            self._apply_nav_mode(state.get_nav_mode())
+
+    def _disconnect_nav_state(self, *_args):
+        conn = getattr(self, "_nav_state_conn", None)
+        if conn is not None:
+            sig, slot = conn
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+            self._nav_state_conn = None
+
+    def _on_state_nav_mode_changed(self, mode: str):
+        try:
+            self._apply_nav_mode(mode)
+        except RuntimeError:
+            self._disconnect_nav_state()
 
     def get_nav_mode(self) -> str:
         """Returns the current navigation mode: '', 'pan', or 'zoom'."""
@@ -46,26 +94,43 @@ class PGNavigationMixin:
     def get_nav_plots(self) -> List[pg.PlotItem]:
         """Returns all PlotItem instances associated with this view."""
         plots = []
-        if hasattr(self, "main_plot") and self.main_plot is not None:
-            plots.append(self.main_plot)
-        if hasattr(self, "_aux_plot_by_channel") and isinstance(
-            self._aux_plot_by_channel, dict
-        ):
-            for p in self._aux_plot_by_channel.values():
-                if p not in plots:
-                    plots.append(p)
-        if hasattr(self, "heat_plot") and self.heat_plot is not None:
-            if self.heat_plot not in plots:
-                plots.append(self.heat_plot)
-        if hasattr(self, "bar_plot") and self.bar_plot is not None:
-            if self.bar_plot not in plots:
-                plots.append(self.bar_plot)
-        if hasattr(self, "_grid_items") and isinstance(self._grid_items, list):
-            for item in self._grid_items:
+
+        def _add(p):
+            if p is not None and p not in plots:
+                plots.append(p)
+
+        _add(getattr(self, "main_plot", None))
+        _add(getattr(self, "top_plot", None))
+
+        channel_panels = getattr(self, "channel_panels", None)
+        if isinstance(channel_panels, list):
+            for panel in channel_panels:
+                _add(getattr(panel, "plot", None))
+
+        right_plots = getattr(self, "right_plots", None)
+        if isinstance(right_plots, dict):
+            for p in right_plots.values():
+                _add(p)
+
+        summary_panels = getattr(self, "summary_panels", None)
+        if isinstance(summary_panels, dict):
+            for panel in summary_panels.values():
+                _add(getattr(panel, "plot", None))
+
+        aux_plots = getattr(self, "_aux_plot_by_channel", None)
+        if isinstance(aux_plots, dict):
+            for p in aux_plots.values():
+                _add(p)
+
+        _add(getattr(self, "heat_plot", None))
+        _add(getattr(self, "bar_plot", None))
+
+        grid_items = getattr(self, "_grid_items", None)
+        if isinstance(grid_items, list):
+            for item in grid_items:
                 if isinstance(item, tuple) and len(item) > 0:
-                    p = item[0]
-                    if p not in plots:
-                        plots.append(p)
+                    _add(item[0])
+
         return plots
 
     def get_primary_nav_plot(self) -> Optional[pg.PlotItem]:
@@ -77,32 +142,29 @@ class PGNavigationMixin:
         plots = self.get_nav_plots()
         return plots[0] if plots else None
 
-    def set_nav_mode(self, mode: str):
-        """Sets navigation mode: '' / 'normal', 'pan', or 'zoom'."""
-        normalized = (mode or "").lower().strip()
-        if normalized in ("pan", "panmode"):
-            self.nav_mode = "pan"
-        elif normalized in ("zoom", "zoommode", "rect", "rectmode"):
-            self.nav_mode = "zoom"
-        else:
-            self.nav_mode = ""
-
-        # Update all plots managed by this view
+    def _apply_nav_mode_to_plots(self):
+        """Apply the current self.nav_mode to all PlotItem ViewBoxes managed by this view."""
+        mode = getattr(self, "nav_mode", "")
         for p in self.get_nav_plots():
             if hasattr(p, "vb") and p.vb is not None:
                 vb = p.vb
-                if self.nav_mode == "pan":
+                if mode == "pan":
                     vb.setMouseEnabled(x=True, y=True)
                     vb.setMouseMode(pg.ViewBox.PanMode)
                     vb.setCursor(Qt.OpenHandCursor)
-                elif self.nav_mode == "zoom":
+                elif mode == "zoom":
                     vb.setMouseEnabled(x=True, y=True)
                     vb.setMouseMode(pg.ViewBox.RectMode)
                     vb.setCursor(Qt.CrossCursor)
                 else:
-                    # Normal mode: disable left-drag pan so clicking does not accidentally move axes
+                    # Normal/Select mode: disable left-drag pan so clicking does not accidentally move axes
                     vb.setMouseEnabled(x=False, y=False)
                     vb.setCursor(Qt.ArrowCursor)
+
+    def _apply_nav_mode(self, mode: str):
+        """Apply navigation mode locally to this view without re-broadcasting to ViewerState."""
+        self.nav_mode = normalize_nav_mode(mode)
+        self._apply_nav_mode_to_plots()
 
         # Sync toolbar actions if present
         if getattr(self, "_action_pan", None) is not None:
@@ -122,6 +184,14 @@ class PGNavigationMixin:
                     cb(self.nav_mode)
                 except Exception:
                     pass
+
+    def set_nav_mode(self, mode: str):
+        """Sets navigation mode: '' / 'normal' / 'select', 'pan', or 'zoom'."""
+        normalized = normalize_nav_mode(mode)
+        self._apply_nav_mode(normalized)
+        state = getattr(self, "state", None)
+        if state is not None and hasattr(state, "set_nav_mode"):
+            state.set_nav_mode(normalized)
 
     def get_view_range(self) -> Tuple[Tuple[float, float], Tuple[float, float]]:
         """Returns ((xmin, xmax), (ymin, ymax)) of the primary plot."""

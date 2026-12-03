@@ -696,6 +696,9 @@ class MultiTraceView(LiveFrameConsumerMixin, QMainWindow):
 
         self.remove_references()
 
+        from ..helpers import connect_mpl_nav_state
+        connect_mpl_nav_state(self, state, "toolbar")
+
         if self.state is None:
             return
 

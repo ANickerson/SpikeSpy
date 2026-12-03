@@ -34,6 +34,7 @@ from PySide6.QtGui import QAction, QColor, QShortcut, QKeySequence, QIcon, QPixm
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -416,13 +417,46 @@ class MdiView(QMainWindow):
         dock.setFeature(QtAds.CDockWidget.DockWidgetPinnable, True)
 
     def _init_permanent_sidebar(self):
-        """Creates the permanent, collapsible left sidebar containing core tool panels."""
+        """Creates the permanent, collapsible left sidebar containing core tool sub-panels."""
         self._permanent_sidebar_docks: List[QtAds.CDockWidget] = []
 
-        self.settings_panel = ViewSettingsPanel(parent=self, state=self.state)
+        self.settings_panel = ViewSettingsPanel(
+            parent=self, state=self.state, initial_page="view", show_page_bar=False
+        )
         self.dock_settings = QtAds.CDockWidget("View Settings")
         self.dock_settings.setWidget(self.settings_panel)
         self._configure_permanent_sidebar_dock(self.dock_settings)
+
+        self.channels_settings_panel = ViewSettingsPanel(
+            parent=self, state=self.state, initial_page="channels", show_page_bar=False
+        )
+        self.channels_settings_panel.setWindowTitle("Channels")
+        self.dock_channels_settings = QtAds.CDockWidget("Channels")
+        self.dock_channels_settings.setWidget(self.channels_settings_panel)
+        self._configure_permanent_sidebar_dock(self.dock_channels_settings)
+
+        self.nav_settings_panel = ViewSettingsPanel(
+            parent=self, state=self.state, initial_page="nav", show_page_bar=False
+        )
+        self.nav_settings_panel.setWindowTitle("Axis Limits")
+        self.dock_nav_settings = QtAds.CDockWidget("Axis Limits")
+        self.dock_nav_settings.setWidget(self.nav_settings_panel)
+        self._configure_permanent_sidebar_dock(self.dock_nav_settings)
+
+        self.stream_settings_panel = ViewSettingsPanel(
+            parent=self, state=self.state, initial_page="stream", show_page_bar=False
+        )
+        self.stream_settings_panel.setWindowTitle("Streaming")
+        self.dock_stream_settings = QtAds.CDockWidget("Streaming")
+        self.dock_stream_settings.setWidget(self.stream_settings_panel)
+        self._configure_permanent_sidebar_dock(self.dock_stream_settings)
+
+        self._sidebar_settings_panels: List[ViewSettingsPanel] = [
+            self.settings_panel,
+            self.channels_settings_panel,
+            self.nav_settings_panel,
+            self.stream_settings_panel,
+        ]
 
         self.active_unit_info_panel = ActiveUnitInfoView(parent=self, state=self.state)
         self.dock_active_unit_info = QtAds.CDockWidget("Active Unit Info")
@@ -441,6 +475,9 @@ class MdiView(QMainWindow):
 
         self._permanent_sidebar_docks = [
             self.dock_settings,
+            self.dock_channels_settings,
+            self.dock_nav_settings,
+            self.dock_stream_settings,
             self.dock_active_unit_info,
             self.dock_shared_channel,
             self.dock_neo_settings,
@@ -643,8 +680,15 @@ class MdiView(QMainWindow):
             self.extra_settings_panels.clear()
         if include_sidebar:
             self._permanent_sidebar_docks = []
+            self._sidebar_settings_panels = []
             self.dock_settings = None
             self.settings_panel = None
+            self.dock_channels_settings = None
+            self.channels_settings_panel = None
+            self.dock_nav_settings = None
+            self.nav_settings_panel = None
+            self.dock_stream_settings = None
+            self.stream_settings_panel = None
             self.dock_active_unit_info = None
             self.active_unit_info_panel = None
             self.dock_shared_channel = None
@@ -1128,11 +1172,46 @@ class MdiView(QMainWindow):
             switch_tab=switch_tab,
         )
 
+    def open_or_show_channels_settings_panel(
+        self, reveal_if_collapsed: bool = True, switch_tab: bool = True
+    ):
+        """Opens or brings to front the Channels settings sub-panel in the left sidebar."""
+        self._ensure_permanent_sidebar()
+        return self._activate_sidebar_dock(
+            self.dock_channels_settings,
+            reveal_if_collapsed=reveal_if_collapsed,
+            switch_tab=switch_tab,
+        )
+
+    def open_or_show_nav_settings_panel(
+        self, reveal_if_collapsed: bool = True, switch_tab: bool = True
+    ):
+        """Opens or brings to front the Axis Limits settings sub-panel in the left sidebar."""
+        self._ensure_permanent_sidebar()
+        return self._activate_sidebar_dock(
+            self.dock_nav_settings,
+            reveal_if_collapsed=reveal_if_collapsed,
+            switch_tab=switch_tab,
+        )
+
+    def open_or_show_stream_settings_panel(
+        self, reveal_if_collapsed: bool = True, switch_tab: bool = True
+    ):
+        """Opens or brings to front the Streaming settings sub-panel in the left sidebar."""
+        self._ensure_permanent_sidebar()
+        return self._activate_sidebar_dock(
+            self.dock_stream_settings,
+            reveal_if_collapsed=reveal_if_collapsed,
+            switch_tab=switch_tab,
+        )
+
     def _refresh_all_settings_panel_targets(self):
         panels: List[ViewSettingsPanel] = []
         if getattr(self, "settings_panel", None) is not None:
             panels.append(self.settings_panel)
-        for sp in list(getattr(self, "extra_settings_panels", [])):
+        for sp in list(getattr(self, "_sidebar_settings_panels", [])) + list(
+            getattr(self, "extra_settings_panels", [])
+        ):
             if sp is not None and sp not in panels:
                 panels.append(sp)
         for sp in panels:
@@ -1150,7 +1229,9 @@ class MdiView(QMainWindow):
         title: Optional[str] = None,
         dock_area=QtAds.RightDockWidgetArea,
     ) -> ViewSettingsPanel:
-        panel = ViewSettingsPanel(parent=self, state=self.state, initial_page=page)
+        panel = ViewSettingsPanel(
+            parent=self, state=self.state, initial_page=page, show_page_bar=False
+        )
         target = (
             target_view
             if target_view is not None
@@ -1190,8 +1271,8 @@ class MdiView(QMainWindow):
         return panel
 
     def open_channel_groups_editor_pane(self):
-        """Opens the View Settings panel and expands the Channel Groups editor pane."""
-        panel = self.open_or_show_view_settings_panel()
+        """Opens the Channels settings sub-panel and expands the Channel Groups editor pane."""
+        panel = self.open_or_show_channels_settings_panel()
         if panel is not None and hasattr(panel, "show_channel_groups_editor"):
             panel.show_channel_groups_editor(open_pane=True)
         return panel
@@ -1516,9 +1597,10 @@ class MdiView(QMainWindow):
         menu_tables.addAction("Spike Proposal Config", lambda: self.open_or_show_spike_proposal_config())
         menu_tables.addAction("Channel Purposes & Preprocessing", lambda: self.open_or_show_channel_purpose_panel())
         menu_tables.addAction("View Settings Panel", lambda: self.open_or_show_view_settings_panel())
+        menu_tables.addAction("Channels Settings Panel", lambda: self.open_or_show_channels_settings_panel())
+        menu_tables.addAction("Axis Limits Panel", lambda: self.open_or_show_nav_settings_panel())
+        menu_tables.addAction("Streaming Settings Panel", lambda: self.open_or_show_stream_settings_panel())
         menu_tables.addAction("Pinned Settings for Active View", lambda: self.new_settings_panel(pinned=True))
-        menu_tables.addAction("Channel & Unit Settings Panel", lambda: self.new_settings_panel(page="channels", title="Channel & Unit Settings"))
-        menu_tables.addAction("Live Streaming Settings Panel", lambda: self.new_settings_panel(page="stream", title="Streaming Settings"))
         menu_tables.addAction("SharedChannelPanel", lambda: self.open_or_show_shared_channel_panel())
         menu_tables.addAction("SpikeGroupTable", lambda: self.newWindow("SpikeGroupTable"))
         menu_tables.addAction("Events", lambda: self.newWindow("Events"))
@@ -1553,6 +1635,51 @@ class MdiView(QMainWindow):
         self.btn_layouts.setMenu(self._layout_menu)
         self._rebuild_layouts_menu()
         self.toolbar.addWidget(self.btn_layouts)
+
+        # 3b. Global Mouse Mode Bar (applies across all views)
+        self.toolbar.addSeparator()
+
+        self.btn_mouse_select = QPushButton("↖ Select", self)
+        self.btn_mouse_select.setCheckable(True)
+        self.btn_mouse_select.setChecked(True)
+        self.btn_mouse_select.setToolTip(
+            "Select / Annotate mode — click to select sweeps or mark spikes across all views"
+        )
+
+        self.btn_mouse_pan = QPushButton("✋ Pan", self)
+        self.btn_mouse_pan.setCheckable(True)
+        self.btn_mouse_pan.setToolTip(
+            "Pan mode — left-drag to pan, right-drag / scroll wheel to zoom across all views"
+        )
+
+        self.btn_mouse_zoom = QPushButton("🔍 Zoom", self)
+        self.btn_mouse_zoom.setCheckable(True)
+        self.btn_mouse_zoom.setToolTip(
+            "Zoom mode — left-drag rectangle to zoom across all views"
+        )
+
+        self.btn_mouse_reset = QPushButton("↺ Reset", self)
+        self.btn_mouse_reset.setToolTip("Reset view range on the active view")
+
+        self.mouse_mode_button_group = QButtonGroup(self)
+        self.mouse_mode_button_group.setExclusive(True)
+        self.mouse_mode_button_group.addButton(self.btn_mouse_select)
+        self.mouse_mode_button_group.addButton(self.btn_mouse_pan)
+        self.mouse_mode_button_group.addButton(self.btn_mouse_zoom)
+
+        self.btn_mouse_select.clicked.connect(lambda _checked=False: self.set_mouse_mode(""))
+        self.btn_mouse_pan.clicked.connect(lambda _checked=False: self.set_mouse_mode("pan"))
+        self.btn_mouse_zoom.clicked.connect(lambda _checked=False: self.set_mouse_mode("zoom"))
+        self.btn_mouse_reset.clicked.connect(lambda _checked=False: self.reset_active_view_range())
+
+        self.toolbar.addWidget(self.btn_mouse_select)
+        self.toolbar.addWidget(self.btn_mouse_pan)
+        self.toolbar.addWidget(self.btn_mouse_zoom)
+        self.toolbar.addWidget(self.btn_mouse_reset)
+
+        if hasattr(self.state, "onNavModeChanged"):
+            self.state.onNavModeChanged.connect(self._sync_mouse_mode_toolbar)
+            self._sync_mouse_mode_toolbar(self.state.get_nav_mode())
 
         # 4. Mode Switcher & Live Cockpit Telemetry / Transport Bar
         self.toolbar.addSeparator()
@@ -1888,6 +2015,15 @@ class MdiView(QMainWindow):
             QAction("View Settings Panel...", self, triggered=lambda: self.open_or_show_view_settings_panel())
         )
         view_menu.addAction(
+            QAction("Channels Settings...", self, triggered=lambda: self.open_or_show_channels_settings_panel())
+        )
+        view_menu.addAction(
+            QAction("Axis Limits...", self, triggered=lambda: self.open_or_show_nav_settings_panel())
+        )
+        view_menu.addAction(
+            QAction("Streaming Settings...", self, triggered=lambda: self.open_or_show_stream_settings_panel())
+        )
+        view_menu.addAction(
             QAction("Recording Settings...", self, triggered=self.open_or_show_neo_settings)
         )
         view_menu.addAction(
@@ -1895,24 +2031,6 @@ class MdiView(QMainWindow):
                 "Pinned Settings for Active View",
                 self,
                 triggered=lambda: self.new_settings_panel(pinned=True),
-            )
-        )
-        view_menu.addAction(
-            QAction(
-                "Channel & Unit Settings Panel",
-                self,
-                triggered=lambda: self.new_settings_panel(
-                    page="channels", title="Channel & Unit Settings"
-                ),
-            )
-        )
-        view_menu.addAction(
-            QAction(
-                "Live Streaming Settings Panel",
-                self,
-                triggered=lambda: self.new_settings_panel(
-                    page="stream", title="Streaming Settings"
-                ),
             )
         )
 
@@ -2409,6 +2527,51 @@ class MdiView(QMainWindow):
             if state is not None:
                 return state
         return self.state
+
+    def set_mouse_mode(self, mode: str):
+        """Set the global mouse interaction mode ('', 'pan', 'zoom') across all views."""
+        if self.state is not None and hasattr(self.state, "set_nav_mode"):
+            self.state.set_nav_mode(mode)
+            self._sync_mouse_mode_toolbar(self.state.get_nav_mode())
+        else:
+            self._sync_mouse_mode_toolbar(mode)
+
+    def _sync_mouse_mode_toolbar(self, mode: str):
+        """Synchronize the top app bar mouse mode buttons with the current global mode."""
+        normalized = (
+            self.state.normalize_nav_mode(mode)
+            if self.state is not None and hasattr(self.state, "normalize_nav_mode")
+            else (mode or "").lower().strip()
+        )
+        mapping = (
+            (getattr(self, "btn_mouse_select", None), normalized == ""),
+            (getattr(self, "btn_mouse_pan", None), normalized == "pan"),
+            (getattr(self, "btn_mouse_zoom", None), normalized == "zoom"),
+        )
+        for btn, checked in mapping:
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(checked)
+                btn.blockSignals(False)
+
+    def reset_active_view_range(self):
+        """Reset zoom/view range on the currently active view."""
+        panel = getattr(self, "settings_panel", None)
+        view = getattr(panel, "active_view", None) if panel is not None else None
+        if view is None and hasattr(self, "mdi"):
+            sub = self.mdi.activeSubWindow()
+            if sub is not None:
+                view = sub.widget()
+        if view is None:
+            return
+        if hasattr(view, "reset_view") and callable(getattr(view, "reset_view")):
+            view.reset_view()
+        elif hasattr(view, "matplotlib_toolbar") and hasattr(
+            view.matplotlib_toolbar, "home"
+        ):
+            view.matplotlib_toolbar.home()
+        elif hasattr(view, "toolbar") and hasattr(view.toolbar, "home"):
+            view.toolbar.home()
 
     def _navigate_stim(self, delta: int):
         state = self._active_viewer_state()

@@ -192,6 +192,8 @@ class SingleTraceView(LiveFrameConsumerMixin, QMainWindow):
         self.spin_chan_spacing.valueChanged.connect(self.updateFigure)
 
         if self.state is not None:
+            from ..helpers import connect_mpl_nav_state
+            connect_mpl_nav_state(self, self.state, "toolbar")
             self._register_data_reload(state, self.updateFigure)
 
             self.state.onUnitChange.connect(lambda *args: setattr(self, "_histogram_dirty", True))
