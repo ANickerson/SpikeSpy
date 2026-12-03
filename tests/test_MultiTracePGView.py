@@ -368,3 +368,128 @@ def test_multitrace_fixed_pgview_buffer_at_top_and_bottom(qtbot, live_streaming_
     assert y_range[0] <= -0.9, f"Expected top buffer <= -0.9, got {y_range[0]}"
     assert y_range[1] >= 5.0, f"Expected bottom buffer >= 5.0, got {y_range[1]}"
 
+
+def test_multitrace_pgview_redraws_during_continuous_upward_scroll(qtbot, live_streaming_state):
+    """Continuous upward scrolling on the heatmap must schedule redraws while scrolling, not only after release."""
+    view = MultiTracePGView(state=live_streaming_state)
+    qtbot.addWidget(view)
+    view.show()
+
+    for i in range(120):
+        w = np.random.randn(1000).astype(np.float32) * 50.0
+        live_streaming_state.append_sweep(1.0 + i, w)
+
+    view.main_plot.setYRange(90.0, 115.0, padding=0)
+    qtbot.wait(50)
+
+    submitted_rects = []
+    orig_submit = view._task_manager.submit_render
+
+    def capture_submit(viewer_id, task_type, payload, priority=None):
+        if task_type == TaskType.MULTI_TRACE_RENDER and "slice_rect" in payload:
+            submitted_rects.append(payload["slice_rect"])
+        return orig_submit(viewer_id, task_type, payload, priority=priority)
+
+    view._task_manager.submit_render = capture_submit
+    try:
+        # Simulate rapid continuous upward drag events (every 15ms < old 60ms debounce)
+        for step in range(8):
+            y_top = 85.0 - step * 8.0
+            view.main_plot.setYRange(y_top, y_top + 25.0, padding=0)
+            qtbot.wait(15)
+
+        # Must have triggered multiple redraws during the drag itself (not deferred until release)
+        assert len(submitted_rects) >= 2
+        assert submitted_rects[-1][1] < submitted_rects[0][1]
+    finally:
+        view._task_manager.submit_render = orig_submit
+
+
+def test_multitrace_pgview_hides_and_redraws_when_unit_turned_off_in_settings(qtbot, live_streaming_state):
+    """Turning off unit overlays via ViewSettingsPanel must immediately hide & clear overlays in heatmap and lines modes."""
+    from spikespy.ViewSettingsPanel import ViewSettingsPanel
+
+    view = MultiTracePGView(state=live_streaming_state)
+    qtbot.addWidget(view)
+    view.show()
+
+    for i in range(10):
+        w = np.random.randn(1000).astype(np.float32) * 50.0
+        live_streaming_state.append_sweep(1.0 + i, w)
+
+    live_streaming_state.setUnit(150, stimno=0, unit_idx=0)
+    live_streaming_state.setUnit(160, stimno=1, unit_idx=0)
+    live_streaming_state.addUnitGroup()
+    live_streaming_state.setUnit(300, stimno=0, unit_idx=1)
+
+    settings_panel = ViewSettingsPanel(state=live_streaming_state)
+    qtbot.addWidget(settings_panel)
+    settings_panel.setActiveView(view)
+
+    # Enable others, verify both tracked and other overlays are visible
+    settings_panel.chk_mt_inc_all.setChecked(True)
+    assert view.tracked_unit_scatter.isVisible()
+    assert len(view.tracked_unit_scatter.data) == 2
+    assert any(scat.isVisible() and len(scat.data) == 1 for scat in view.other_unit_scatters)
+
+    # Turn off active unit in settings panel
+    settings_panel.chk_mt_inc_unit.setChecked(False)
+    assert not view.includeUnitCheckbox.isChecked()
+    assert not view.tracked_unit_scatter.isVisible()
+    assert len(view.tracked_unit_scatter.data) == 0
+
+    # Turn off other units in settings panel
+    settings_panel.chk_mt_inc_all.setChecked(False)
+    assert not view.includeAllUnitsCheckBox.isChecked()
+    assert all((not scat.isVisible()) and len(scat.data) == 0 for scat in view.other_unit_scatters)
+
+    # In lines mode, turning tracked unit off must also hide highlight_segments and points_scatter
+    view.mode = "lines"
+    settings_panel.chk_mt_inc_unit.setChecked(True)
+    view.setup_figure()
+    assert view.highlight_segments.isVisible()
+    assert view.points_scatter.isVisible()
+
+    settings_panel.chk_mt_inc_unit.setChecked(False)
+    assert not view.highlight_segments.isVisible()
+    assert not view.points_scatter.isVisible()
+    assert len(view.points_scatter.data) == 0
+
+
+def test_multitrace_pgview_unit_overlay_uses_translucent_highlight(qtbot, live_streaming_state):
+    """Unit overlays on heatmap/lines must use translucent brushes so underlying data stays visible."""
+    from spikespy.MultiTracePGView import (
+        TRACKED_UNIT_OVERLAY_ALPHA,
+        OTHER_UNIT_OVERLAY_ALPHA,
+        UNIT_ONLY_TRACKED_ALPHA,
+    )
+
+    view = MultiTracePGView(state=live_streaming_state)
+    qtbot.addWidget(view)
+    view.show()
+
+    for i in range(5):
+        w = np.random.randn(1000).astype(np.float32) * 50.0
+        live_streaming_state.append_sweep(1.0 + i, w)
+
+    live_streaming_state.setUnit(150, stimno=0, unit_idx=0)
+    live_streaming_state.addUnitGroup()
+    live_streaming_state.setUnit(300, stimno=0, unit_idx=1)
+    view.includeAllUnitsCheckBox.setChecked(True)
+
+    # Heatmap mode: brushes must be translucent (< 128 alpha)
+    tracked_brush = view.tracked_unit_scatter.opts["brush"]
+    assert tracked_brush.color().alpha() == TRACKED_UNIT_OVERLAY_ALPHA
+    assert tracked_brush.color().alpha() < 128
+
+    assert len(view.other_unit_scatters) > 0
+    other_brush = view.other_unit_scatters[0].opts["brush"]
+    assert other_brush.color().alpha() == OTHER_UNIT_OVERLAY_ALPHA
+    assert other_brush.color().alpha() < 128
+
+    # Unit-only mode: higher opacity since there is no underlying data
+    view.mode = "unitonly"
+    view.plot_spikegroups()
+    assert view.tracked_unit_scatter.opts["brush"].color().alpha() == UNIT_ONLY_TRACKED_ALPHA
+
+

@@ -114,6 +114,16 @@ class MultiTracePlotManager(QWidget):
         self.combo_channel.currentIndexChanged.connect(self._on_channel_changed)
         form.addRow(self.lbl_channel, self.combo_channel)
 
+        self.lbl_mode = QLabel("Mode:")
+        self.combo_mode = QComboBox(grp)
+        self.combo_mode.setToolTip("Display mode for this panel (or inherit view default)")
+        self.combo_mode.addItem("Default (View Mode)", userData=None)
+        self.combo_mode.addItem("Heatmap", userData="heatmap")
+        self.combo_mode.addItem("Lines", userData="lines")
+        self.combo_mode.addItem("Unit Only", userData="unitonly")
+        self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
+        form.addRow(self.lbl_mode, self.combo_mode)
+
         self.lbl_visible = QLabel("Visible:")
         self.chk_visible = QCheckBox("Show summary graph", grp)
         self.chk_visible.toggled.connect(self._on_visible_toggled)
@@ -259,6 +269,7 @@ class MultiTracePlotManager(QWidget):
                 spec.get("window_group"),
                 spec.get("window_width_ms"),
                 spec.get("x_linked"),
+                spec.get("mode"),
             )
             for spec in specs
         )
@@ -360,17 +371,21 @@ class MultiTracePlotManager(QWidget):
             )
 
             show_slot_options = is_channel
+            self._set_row_visible(self.lbl_mode, self.combo_mode, show_slot_options)
             self._set_row_visible(self.lbl_pin, self.combo_pin, show_slot_options)
             self._set_row_visible(self.lbl_group, self.combo_group, show_slot_options)
             self._set_row_visible(self.lbl_width, self.spin_width, show_slot_options)
             self._set_row_visible(self.lbl_link, self.chk_link, show_slot_options)
 
             if show_slot_options:
+                mode_idx = self.combo_mode.findData(spec.get("mode"))
+                self.combo_mode.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
                 self._populate_pin_combo(spec.get("pinned_unit_idx"))
                 self._populate_group_combo(spec.get("window_group"))
                 self.spin_width.setValue(float(spec.get("window_width_ms", 20.0)))
                 self.chk_link.setChecked(bool(spec.get("x_linked", True)))
             else:
+                self.combo_mode.setCurrentIndex(0)
                 self._populate_pin_combo(None)
                 self._populate_group_combo(None)
                 self.chk_link.setChecked(True)
@@ -390,6 +405,8 @@ class MultiTracePlotManager(QWidget):
         for w in (
             self.lbl_channel,
             self.combo_channel,
+            self.lbl_mode,
+            self.combo_mode,
             self.lbl_visible,
             self.chk_visible,
             self.lbl_pin,
@@ -606,6 +623,16 @@ class MultiTracePlotManager(QWidget):
             return
         channel = self.combo_channel.itemData(index)
         view.set_plot_slot_channel(int(spec["slot_idx"]), channel)
+
+    def _on_mode_changed(self, index: int):
+        if self._updating:
+            return
+        spec = self._selected_spec()
+        view = self._safe_view()
+        if spec is None or view is None or spec.get("kind") != "channel":
+            return
+        mode_val = self.combo_mode.itemData(index)
+        view.set_plot_slot_options(int(spec["slot_idx"]), mode=mode_val)
 
     def _on_visible_toggled(self, checked: bool):
         if self._updating:

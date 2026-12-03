@@ -65,6 +65,13 @@ SET2_COLORS = [
     (179, 179, 179),
 ]
 
+# Translucent highlight alphas so underlying heatmap/trace data remains visible
+TRACKED_UNIT_OVERLAY_ALPHA = 65
+OTHER_UNIT_OVERLAY_ALPHA = 75
+UNIT_ONLY_TRACKED_ALPHA = 220
+UNIT_ONLY_OTHER_ALPHA = 200
+
+
 
 class EphysTimeAxisItem(pg.AxisItem):
     """Custom AxisItem converting sample index to milliseconds (stimulus-locked time)."""
@@ -129,11 +136,12 @@ class ChannelPlotPanel:
         self.std: float = 1.0
         self.has_data: bool = False
 
-        # Independent X-axis linking, unit pinning, and window groups
+        # Independent X-axis linking, unit pinning, window groups, and per-panel display mode
         self.x_linked: bool = True
         self.pinned_unit_idx: Optional[int] = None
         self.window_width_ms: float = 20.0
         self.window_group: Optional[str] = None
+        self.mode: Optional[str] = None  # None = inherit view.mode; or "heatmap", "lines", "unitonly"
 
 
 class SummaryLinePanel:
@@ -188,12 +196,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.state: Optional[ViewerState] = None
         self.mode: str = "heatmap"
         self.lock_to_stim: bool = False
-        self.fixed_height: bool = False
         self.y_axis_mode: str = "sweep"
-        self.n_lines_pre: int = 5
-        self.n_lines_post: int = 5
-        self.time_window_s: float = 10.0
-        self.post_seconds: float = 0.0
         self.scale: float = 1.0
         self.scale_mode: str = "std"
         self.link_x_axis: bool = True
@@ -306,10 +309,12 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.glw.scene().sigMouseClicked.connect(self._on_plot_clicked)
         self.glw.scene().sigMouseMoved.connect(self._on_plot_mouse_moved)
 
-        # Handle view range changes to dynamically render visible area
+        # Handle view range changes to dynamically render visible area (throttled ~30 FPS)
+        self._last_range_render_ts: float = 0.0
+        self._in_range_render: bool = False
         self._range_timer = QTimer(self)
         self._range_timer.setSingleShot(True)
-        self._range_timer.setInterval(60)
+        self._range_timer.setInterval(33)
         self._range_timer.timeout.connect(self._on_range_timer_timeout)
 
         # Build initial channel panels
@@ -380,37 +385,14 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         toolbar.addWidget(self.includeAllUnitsCheckBox)
         toolbar.addSeparator()
 
-        # Mode Radio Buttons & Fixed Height & Y-Axis Mode
+        # Mode Radio Buttons & Y-Axis Mode
         self.lock_to_stimCheckBox = QCheckBox("lock")
         self.lock_to_stimCheckBox.stateChanged.connect(self._on_lock_changed)
-
-        self.fixed_height_checkbox = QCheckBox("Fixed Height")
-        self.fixed_height_checkbox.setChecked(self.fixed_height)
-        self.fixed_height_checkbox.stateChanged.connect(self._on_fixed_height_changed)
 
         self.y_axis_combo = QComboBox(self)
         self.y_axis_combo.addItems(["Sweep", "Time"])
         self.y_axis_combo.setCurrentText("Time" if self.y_axis_mode == "time" else "Sweep")
         self.y_axis_combo.currentTextChanged.connect(self._on_y_axis_mode_changed)
-
-        self.pre_label = QLabel("Pre:")
-        self.pre_spinner = QSpinBox(self)
-        self.pre_spinner.setRange(0, 500)
-        self.pre_spinner.setValue(self.n_lines_pre)
-        self.pre_spinner.valueChanged.connect(self._on_pre_changed)
-
-        self.post_label = QLabel("Post:")
-        self.post_spinner = QSpinBox(self)
-        self.post_spinner.setRange(0, 500)
-        self.post_spinner.setValue(self.n_lines_post)
-        self.post_spinner.valueChanged.connect(self._on_post_changed)
-
-        self.time_window_label = QLabel("Window:")
-        self.time_window_spinner = QDoubleSpinBox(self)
-        self.time_window_spinner.setRange(0.1, 3600.0)
-        self.time_window_spinner.setValue(self.time_window_s)
-        self.time_window_spinner.setSuffix(" s")
-        self.time_window_spinner.valueChanged.connect(self._on_time_window_changed)
 
         linesRadio = QRadioButton("lines")
         heatmapRadio = QRadioButton("heatmap")
@@ -438,14 +420,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
         toolbar.addWidget(QLabel("Mode:"))
         toolbar.addWidget(self.lock_to_stimCheckBox)
-        toolbar.addWidget(self.fixed_height_checkbox)
         toolbar.addWidget(self.y_axis_combo)
-        toolbar.addWidget(self.pre_label)
-        toolbar.addWidget(self.pre_spinner)
-        toolbar.addWidget(self.post_label)
-        toolbar.addWidget(self.post_spinner)
-        toolbar.addWidget(self.time_window_label)
-        toolbar.addWidget(self.time_window_spinner)
         toolbar.addWidget(linesRadio)
         toolbar.addWidget(heatmapRadio)
         toolbar.addWidget(unitOnlyRadio)
@@ -553,17 +528,38 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.addToolBar(Qt.TopToolBarArea, toolbar)
         self._update_toolbar_visibility()
 
+    def get_panel_mode(self, panel: Optional[ChannelPlotPanel] = None) -> str:
+        """Return effective display mode ('heatmap', 'lines', or 'unitonly') for a channel panel."""
+        if panel is not None:
+            m = getattr(panel, "mode", None)
+            if m in ("heatmap", "lines", "unitonly"):
+                return m
+        return self.mode
+
+    def set_panel_mode(self, slot_idx: int, mode: Optional[str]):
+        """Set per-panel display mode override (None inherits view default mode)."""
+        if not (0 <= slot_idx < len(self.channel_panels)):
+            return
+        if mode is not None and mode not in ("heatmap", "lines", "unitonly"):
+            return
+        panel = self.channel_panels[slot_idx]
+        if getattr(panel, "mode", None) == mode:
+            return
+        panel.mode = mode
+        self._update_toolbar_visibility()
+        self._update_channel_titles()
+        self.setup_figure()
+        self.plotsChanged.emit()
+
+    def _has_any_panel_in_mode(self, mode_name: str) -> bool:
+        if not self.channel_panels:
+            return self.mode == mode_name
+        return any(self.get_panel_mode(p) == mode_name for p in self.channel_panels)
+
     def _on_scale_changed(self, val: float):
         self.scale = float(val)
-        if self.mode == "lines":
-            self.setup_figure()
-
-    def _on_fixed_height_changed(self, state):
-        self.fixed_height = bool(state)
-        self._update_toolbar_visibility()
-        if self.state and self.state.stimno is not None:
-            self.update_ylim(self.state.stimno)
-        self.setup_figure()
+        if self._has_any_panel_in_mode("lines"):
+            self._update_lines_panels()
 
     def _on_y_axis_mode_changed(self, mode_text: str):
         self.y_axis_mode = mode_text.lower()
@@ -572,50 +568,22 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self.update_ylim(self.state.stimno)
         self.setup_figure()
 
-    def _on_pre_changed(self, val: int):
-        self.n_lines_pre = int(val)
-        if self.fixed_height and self.state and self.state.stimno is not None:
-            self.update_ylim(self.state.stimno)
-            self.setup_figure()
-
-    def _on_post_changed(self, val: int):
-        self.n_lines_post = int(val)
-        if self.fixed_height and self.state and self.state.stimno is not None:
-            self.update_ylim(self.state.stimno)
-            self.setup_figure()
-
-    def _on_time_window_changed(self, val: float):
-        self.time_window_s = float(val)
-        if self.fixed_height and self.state and self.state.stimno is not None:
-            self.update_ylim(self.state.stimno)
-            self.setup_figure()
-
     def _on_link_x_changed(self, state):
         self.link_x_axis = bool(state)
         self._update_axis_linking()
 
     def _update_toolbar_visibility(self):
-        is_lines = self.mode == "lines"
-        is_fixed = getattr(self, "fixed_height", False)
-        is_time = getattr(self, "y_axis_mode", "sweep") == "time"
+        has_lines = self._has_any_panel_in_mode("lines")
+        has_heatmap = self._has_any_panel_in_mode("heatmap")
 
         if hasattr(self, "scale_spinner"):
-            self.scale_spinner.setVisible(is_lines)
+            self.scale_spinner.setVisible(has_lines)
         if hasattr(self, "contrast_min_label"):
-            self.contrast_min_label.setVisible(not is_lines)
-            self.contrast_max_label.setVisible(not is_lines)
-            self.lowerSpinBox.setVisible(not is_lines)
-            self.upperSpinBox.setVisible(not is_lines)
-
-        if hasattr(self, "pre_label"):
-            self.pre_label.setVisible(is_fixed and not is_time)
-            self.pre_spinner.setVisible(is_fixed and not is_time)
-            self.post_label.setVisible(is_fixed and not is_time)
-            self.post_spinner.setVisible(is_fixed and not is_time)
-
-        if hasattr(self, "time_window_label"):
-            self.time_window_label.setVisible(is_fixed and is_time)
-            self.time_window_spinner.setVisible(is_fixed and is_time)
+            show_contrast = has_heatmap or not has_lines
+            self.contrast_min_label.setVisible(show_contrast)
+            self.contrast_max_label.setVisible(show_contrast)
+            self.lowerSpinBox.setVisible(show_contrast)
+            self.upperSpinBox.setVisible(show_contrast)
 
     def _build_channel_menus(self):
         # + Channel menu
@@ -707,6 +675,21 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         act_edit.triggered.connect(
             lambda: self.open_plot_manager(f"channel:{panel.slot_idx}")
         )
+
+        mode_menu = menu.addMenu("Display Mode")
+        cur_panel_mode = getattr(panel, "mode", None)
+        for mode_val, mode_label in (
+            (None, f"Default ({self.mode})"),
+            ("heatmap", "Heatmap"),
+            ("lines", "Lines"),
+            ("unitonly", "Unit Only"),
+        ):
+            act_m = mode_menu.addAction(mode_label)
+            act_m.setCheckable(True)
+            act_m.setChecked(cur_panel_mode == mode_val)
+            act_m.triggered.connect(
+                lambda checked=False, idx=panel.slot_idx, m=mode_val: self.set_panel_mode(idx, m)
+            )
         menu.addSeparator()
 
         if ch_name:
@@ -1147,13 +1130,16 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
         extra = ""
         if panel is not None:
+            if getattr(panel, "mode", None):
+                mode_labels = {"heatmap": "Heatmap", "lines": "Lines", "unitonly": "Unit Only"}
+                extra += f" [{mode_labels.get(panel.mode, panel.mode)}]"
             if getattr(panel, "pinned_unit_idx", None) is not None and self.state and 0 <= panel.pinned_unit_idx < len(self.state.spike_groups):
                 u_name = getattr(self.state.spike_groups[panel.pinned_unit_idx].event, "name", str(panel.pinned_unit_idx))
-                extra = f" [Pin: Unit {u_name}]"
+                extra += f" [Pin: Unit {u_name}]"
             elif getattr(panel, "window_group", None):
-                extra = f" [{panel.window_group}]"
+                extra += f" [{panel.window_group}]"
             elif not getattr(panel, "x_linked", True):
-                extra = " [X-Detached]"
+                extra += " [X-Detached]"
 
         return f"{star}[{slot_label}] {ch_name}{status}{extra}"
 
@@ -1192,6 +1178,18 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self.plot_right_axis()
             self.plotsChanged.emit()
             return
+
+        # Snapshot per-panel options before rebuilding
+        prev_panel_opts = [
+            {
+                "mode": getattr(p, "mode", None),
+                "x_linked": getattr(p, "x_linked", True),
+                "pinned_unit_idx": getattr(p, "pinned_unit_idx", None),
+                "window_width_ms": getattr(p, "window_width_ms", 20.0),
+                "window_group": getattr(p, "window_group", None),
+            }
+            for p in self.channel_panels
+        ]
 
         # Count changed - remove right plots and channel panels from glw
         for p in self.right_plots.values():
@@ -1277,7 +1275,10 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
             # 4. Spike group scatter points
             tracked_scatter = pg.ScatterPlotItem(
-                size=8, symbol="s", pen=None, brush=pg.mkBrush(255, 0, 0, 200)
+                size=10,
+                symbol="s",
+                pen=None,
+                brush=pg.mkBrush(255, 0, 0, TRACKED_UNIT_OVERLAY_ALPHA),
             )
             plot.addItem(tracked_scatter)
 
@@ -1322,6 +1323,15 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             )
             panel.candidate_band = candidate_band
             panel.candidate_scatter = candidate_scatter
+            if i < len(prev_panel_opts):
+                opts = prev_panel_opts[i]
+                panel.mode = opts["mode"]
+                panel.x_linked = opts["x_linked"]
+                panel.pinned_unit_idx = opts["pinned_unit_idx"]
+                panel.window_width_ms = opts["window_width_ms"]
+                panel.window_group = opts["window_group"]
+                title = self._format_channel_title(i, target_n, ch_name, primary_ch, panel=panel)
+                plot.setTitle(title, color="#333", size="9pt")
             self.channel_panels.append(panel)
 
         # Backward compatibility aliases
@@ -1364,11 +1374,12 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            try:
-                self.main_plot.vb.sigRangeChanged.disconnect(self._on_view_range_changed)
-            except Exception:
-                pass
-        self.main_plot.vb.sigRangeChanged.connect(self._on_view_range_changed)
+            for p in self.channel_panels:
+                try:
+                    p.plot.vb.sigRangeChanged.disconnect(self._on_view_range_changed)
+                except Exception:
+                    pass
+                p.plot.vb.sigRangeChanged.connect(self._on_view_range_changed)
         self._apply_nav_mode_to_plots()
         self.plotsChanged.emit()
 
@@ -1616,6 +1627,8 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                         getattr(panel, "window_width_ms", 20.0)
                     ),
                     "x_linked": bool(getattr(panel, "x_linked", True)),
+                    "mode": getattr(panel, "mode", None),
+                    "effective_mode": self.get_panel_mode(panel),
                 }
             )
 
@@ -1725,6 +1738,24 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.displayed_channels.insert(
             target, self.displayed_channels.pop(slot_idx)
         )
+        if len(self.channel_panels) > max(slot_idx, target):
+            opts = [
+                (
+                    getattr(p, "mode", None),
+                    getattr(p, "x_linked", True),
+                    getattr(p, "pinned_unit_idx", None),
+                    getattr(p, "window_width_ms", 20.0),
+                    getattr(p, "window_group", None),
+                )
+                for p in self.channel_panels
+            ]
+            opts.insert(target, opts.pop(slot_idx))
+            for p, (m, xl, pu, ww, wg) in zip(self.channel_panels, opts):
+                p.mode = m
+                p.x_linked = xl
+                p.pinned_unit_idx = pu
+                p.window_width_ms = ww
+                p.window_group = wg
         self._sync_linked_channel_group()
         self.setup_figure()
         self.reset_right_axes_data()
@@ -1745,8 +1776,8 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
     def set_plot_slot_options(self, slot_idx: int, **options):
         """Update per-plot options for a channel plot.
 
-        Supported keys: ``channel_name``, ``pinned_unit_idx``, ``window_group``,
-        ``window_width_ms`` and ``x_linked``.
+        Supported keys: ``channel_name``, ``mode``, ``pinned_unit_idx``,
+        ``window_group``, ``window_width_ms`` and ``x_linked``.
         """
         if not (0 <= slot_idx < len(self.channel_panels)):
             return
@@ -1754,6 +1785,14 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
         if "channel_name" in options:
             self.set_plot_slot_channel(slot_idx, options["channel_name"])
+
+        mode_changed = False
+        if "mode" in options:
+            new_mode = options["mode"]
+            if new_mode is None or new_mode in ("heatmap", "lines", "unitonly"):
+                if getattr(panel, "mode", None) != new_mode:
+                    panel.mode = new_mode
+                    mode_changed = True
 
         if "pinned_unit_idx" in options:
             panel.pinned_unit_idx = options["pinned_unit_idx"]
@@ -1768,6 +1807,9 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self._update_axis_linking()
         self._apply_pinned_unit_windows()
         self._update_channel_titles()
+        if mode_changed:
+            self._update_toolbar_visibility()
+            self.setup_figure()
         self.plotsChanged.emit()
 
     def set_plot_visible(self, key: str, visible: bool):
@@ -1947,14 +1989,31 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self.update_ylim(self.state.stimno)
 
     def _on_view_range_changed(self, *args):
-        if getattr(self, "_has_initialized_ranges", False) and not self.is_view_culled():
+        if (
+            getattr(self, "_in_range_render", False)
+            or not getattr(self, "_has_initialized_ranges", False)
+            or self.is_view_culled()
+        ):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_range_render_ts", 0.0) >= 0.033:
+            self._last_range_render_ts = now
+            self._range_timer.stop()
+            self._on_range_timer_timeout()
+        elif not self._range_timer.isActive():
             self._range_timer.start()
 
     def _on_range_timer_timeout(self):
         if self.state is not None and not self.is_view_culled():
-            self._schedule_render(self.state.stimno if self.state else None)
-            if self.mode == "lines":
-                self.setup_figure()
+            self._last_range_render_ts = time.monotonic()
+            self._in_range_render = True
+            try:
+                if self._has_any_panel_in_mode("heatmap"):
+                    self._schedule_render(self.state.stimno if self.state else None)
+                if self._has_any_panel_in_mode("lines"):
+                    self._update_lines_panels()
+            finally:
+                self._in_range_render = False
 
     def reset_view(self):
         self.update_axis()
@@ -2390,7 +2449,10 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         if self.mode != getattr(self, "_last_setup_mode", None) or not any(p.has_data for p in self.channel_panels):
             self.setup_figure()
             return
-        self._schedule_render(stimno)
+        if self._has_any_panel_in_mode("heatmap"):
+            self._schedule_render(stimno)
+        if self._has_any_panel_in_mode("lines"):
+            self._update_lines_panels()
 
         # Lightweight UI updates
         self.plot_curstim_line(self.state.stimno)
@@ -2454,7 +2516,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         y_range = self.main_plot.viewRange()[1]
         y_min = min(y_range)
         y_max = max(y_range)
-        pad = max(10, int(abs(y_max - y_min) * 0.15))
+        pad = max(12, int(abs(y_max - y_min) * 0.25))
         slice_start = max(0, int(np.floor(y_min - pad)))
         slice_stop = min(n_sweeps, int(np.ceil(y_max + pad)))
         if slice_stop <= slice_start:
@@ -2615,7 +2677,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             return
         n_sweeps, n_samples = full_shape
         
-        if self.mode == "heatmap":
+        if self.channel_panels and self.get_panel_mode(self.channel_panels[0]) == "heatmap":
             vmin = result.get("clim", (None, None))[0]
             vmax = result.get("clim", (None, None))[1]
             if vmin is not None and vmax is not None:
@@ -2625,33 +2687,39 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             if clipped_data is not None:
                 self.img_item.setImage(clipped_data, autoLevels=False, levels=(vmin, max(vmin + 0.001, vmax)))
                 self.img_item.setVisible(True)
-                if self.channel_panels:
-                    self.channel_panels[0].has_data = True
-                    self.channel_panels[0].empty_text_item.setVisible(False)
+                self.channel_panels[0].has_data = True
+                self.channel_panels[0].empty_text_item.setVisible(False)
                 slice_rect = result.get("slice_rect")
                 if slice_rect is not None:
                     self.img_item.setRect(QRectF(*slice_rect))
                 else:
                     self.img_item.setRect(QRectF(0, 0, n_samples, n_sweeps))
-            # If multiple channels are displayed, update auxiliary channel panels
-            if len(self.channel_panels) > 1:
-                for p in self.channel_panels[1:]:
-                    if not p.has_data or not p.channel_name:
-                        continue
-                    ch_erp = self.get_channel_erp_signal(p.channel_name)
-                    if ch_erp is not None and len(ch_erp) > 0:
-                        ch_mag = ch_erp.magnitude if hasattr(ch_erp, "magnitude") else ch_erp
+
+        # If multiple channels are displayed, update auxiliary channel panels in heatmap mode
+        if len(self.channel_panels) > 1:
+            for p in self.channel_panels[1:]:
+                if self.get_panel_mode(p) != "heatmap":
+                    continue
+                if not p.has_data or not p.channel_name:
+                    continue
+                ch_erp = self.get_channel_erp_signal(p.channel_name)
+                if ch_erp is not None and len(ch_erp) > 0:
+                    ch_mag = ch_erp.magnitude if hasattr(ch_erp, "magnitude") else ch_erp
+                    if getattr(self, "scale_mode", "std") == "mV":
+                        ch_vmin = self.lowerSpinBox.value()
+                        ch_vmax = self.upperSpinBox.value()
+                    else:
                         ch_vmin = p.std * self.lowerSpinBox.value()
                         ch_vmax = p.std * self.upperSpinBox.value()
-                        p.img_item.setLevels((ch_vmin, max(ch_vmin + 0.001, ch_vmax)))
-                        p.img_item.setImage(ch_mag, autoLevels=False, levels=(ch_vmin, max(ch_vmin + 0.001, ch_vmax)))
+                    p.img_item.setLevels((ch_vmin, max(ch_vmin + 0.001, ch_vmax)))
+                    p.img_item.setImage(ch_mag, autoLevels=False, levels=(ch_vmin, max(ch_vmin + 0.001, ch_vmax)))
         
-        elif self.mode == "lines":
-            # Lines mode rendering is handled in setup_figure
-            pass
-        
-        # Stim line
-        stimno = result.get("stimno")
+        # Stim line (prefer live state.stimno so stale async tasks cannot revert it)
+        stimno = (
+            self.state.stimno
+            if self.state is not None and self.state.stimno is not None
+            else result.get("stimno")
+        )
         if stimno is not None:
             self.plot_curstim_line(stimno)
 
@@ -2729,6 +2797,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         target_unit_idx = self.get_target_unit_idx()
 
         for panel_idx, panel in enumerate(self.channel_panels):
+            tracked_alpha, other_alpha = self._unit_overlay_alphas(panel)
             # Clear existing scatter items for this panel
             for scat in panel.other_unit_scatters:
                 try:
@@ -2748,7 +2817,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 self.other_unit_scatters = panel.other_unit_scatters
 
             if not panel.has_data:
-                panel.tracked_unit_scatter.clear()
+                self._clear_scatter_item(panel.tracked_unit_scatter)
                 continue
 
             # 1. Other Units (only if "Others" checkbox is checked)
@@ -2767,7 +2836,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                                 size=8,
                                 symbol="s",
                                 pen=None,
-                                brush=pg.mkBrush(*c, 200),
+                                brush=pg.mkBrush(*c, other_alpha),
                             )
                             panel.plot.addItem(scat)
                             panel.other_unit_scatters.append(scat)
@@ -2779,7 +2848,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                                 panel.plot.addItem(lbl)
                                 panel.legend_items.append(lbl)
 
-            # 2. Tracked Unit (Red)
+            # 2. Tracked Unit (Red translucent highlight)
             if self.includeUnitCheckbox.isChecked() and 0 <= target_unit_idx < len(self.state.spike_groups):
                 if target_unit_idx in result:
                     data = result[target_unit_idx]
@@ -2791,7 +2860,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                             size=10,
                             symbol="s",
                             pen=None,
-                            brush=pg.mkBrush(255, 0, 0, 220),
+                            brush=pg.mkBrush(255, 0, 0, tracked_alpha),
                         )
                         panel.tracked_unit_scatter.setVisible(True)
 
@@ -2802,8 +2871,12 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                             lbl.setPos(pts_arr[0, 0], pts_arr[0, 1])
                             panel.plot.addItem(lbl)
                             panel.legend_items.append(lbl)
+                    else:
+                        self._clear_scatter_item(panel.tracked_unit_scatter)
+                else:
+                    self._clear_scatter_item(panel.tracked_unit_scatter)
             else:
-                panel.tracked_unit_scatter.clear()
+                self._clear_scatter_item(panel.tracked_unit_scatter)
 
             # 3. Candidate preview (amber open circles + dashed latency band)
             show_candidate = (
@@ -2826,9 +2899,33 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 panel.candidate_band.setRegion((center - half, center + half))
                 panel.candidate_band.setVisible(True)
             else:
-                panel.candidate_scatter.clear()
-                panel.candidate_scatter.setVisible(False)
+                self._clear_scatter_item(panel.candidate_scatter)
                 panel.candidate_band.setVisible(False)
+
+        if hasattr(self, "glw") and self.glw is not None and self.glw.viewport() is not None:
+            self.glw.viewport().update()
+
+    def _unit_overlay_alphas(self, panel: Optional[ChannelPlotPanel] = None) -> Tuple[int, int]:
+        """Return (tracked_alpha, other_alpha) for unit overlays.
+
+        Uses translucent highlighting in heatmap/lines modes so underlying data
+        remains visible, and higher opacity in unit-only mode.
+        """
+        if self.get_panel_mode(panel) == "unitonly":
+            return (UNIT_ONLY_TRACKED_ALPHA, UNIT_ONLY_OTHER_ALPHA)
+        return (TRACKED_UNIT_OVERLAY_ALPHA, OTHER_UNIT_OVERLAY_ALPHA)
+
+    @staticmethod
+    def _clear_scatter_item(scat: Optional[pg.ScatterPlotItem]):
+        """Hide and clear a ScatterPlotItem while invalidating its previous scene bounds."""
+        if scat is None:
+            return
+        try:
+            scat.setVisible(False)
+            scat.prepareGeometryChange()
+            scat.clear()
+        except Exception:
+            pass
 
 
     @quiet_fail
@@ -2850,35 +2947,19 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
     def update_ylim(self, curStim: int):
         if self.state is None or self.state.event_signal is None:
             return
-        ch_n_sweeps = len(self.state.event_signal)
-
-        if getattr(self, "fixed_height", False):
-            if getattr(self, "y_axis_mode", "sweep") == "time":
-                stim_times_s = self._get_stim_times_s()
-                if stim_times_s is not None and len(stim_times_s) > 0:
-                    time_win = float(getattr(self, "time_window_s", 10.0))
-                    post_s = float(getattr(self, "post_seconds", 0.0))
-                    pad = max(time_win * 0.05, 0.1)
-                    y_top = -time_win - pad
-                    y_bottom = max(0.0, post_s) + pad
-                    self.main_plot.setYRange(y_top, y_bottom, padding=0)
-            else:
-                pre = int(getattr(self, "n_lines_pre", 5))
-                post = int(getattr(self, "n_lines_post", 5))
-                start = max(curStim - pre, 0)
-                stop = min(start + pre + post + 1, ch_n_sweeps)
-                self.main_plot.setYRange(start - 0.5, stop - 0.5, padding=0)
-        elif self.lock_to_stim:
+        if self.lock_to_stim:
             y_range = self.main_plot.viewRange()[1]
             w = max(abs(y_range[1] - y_range[0]) / 2, 2)
             self.main_plot.setYRange(curStim - w, curStim + w, padding=0)
 
     @Slot()
     def updateAll(self):
-        """Update contrast thresholds rapidly via PyQtGraph LUT levels across all channels."""
-        if self.mode != "heatmap" or self.state is None:
+        """Update contrast thresholds rapidly via PyQtGraph LUT levels across all heatmap panels."""
+        if self.state is None:
             return
         for p in self.channel_panels:
+            if self.get_panel_mode(p) != "heatmap":
+                continue
             if p.has_data and hasattr(p, "img_item"):
                 if getattr(self, "scale_mode", "std") == "mV":
                     vmin = self.lowerSpinBox.value()
@@ -2887,6 +2968,245 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     vmin = p.std * self.lowerSpinBox.value()
                     vmax = p.std * self.upperSpinBox.value()
                 p.img_item.setLevels((vmin, max(vmin + 0.001, vmax)))
+
+    def _render_panel_lines(
+        self,
+        panel: ChannelPlotPanel,
+        erp_mag: np.ndarray,
+        cur_stim: int,
+        is_time: bool,
+        stim_times_s: Optional[np.ndarray],
+        t_selected: float,
+    ):
+        """Fast vectorized lines-mode rendering with X/Y viewport cropping and min/max decimation."""
+        ch_n_sweeps, n_pts = erp_mag.shape
+        panel.img_item.setVisible(False)
+        panel.stim_line.setVisible(False)
+        panel.lines_curve.setVisible(True)
+
+        scale = float(getattr(self, "scale", 1.0))
+        scale_mode = getattr(self, "scale_mode", "std")
+        if scale_mode == "std":
+            std_val = float(panel.std) if panel.std > 0 else 1.0
+            eff_scale = scale / (std_val * 8.0)
+        else:
+            eff_scale = scale
+
+        (x_v0, x_v1), (y_v0, y_v1) = panel.plot.viewRange()
+        x_min_v, x_max_v = min(x_v0, x_v1), max(x_v0, x_v1)
+        y_min_v, y_max_v = min(y_v0, y_v1), max(y_v0, y_v1)
+
+        has_ranges = getattr(self, "_has_initialized_ranges", False)
+        if not has_ranges or x_max_v <= x_min_v or (x_min_v == 0.0 and x_max_v == 1.0 and n_pts > 10):
+            x_start, x_stop = 0, n_pts
+        else:
+            x_pad = max(20, int((x_max_v - x_min_v) * 0.2))
+            x_start = max(0, int(np.floor(x_min_v - x_pad)))
+            x_stop = min(n_pts, int(np.ceil(x_max_v + x_pad)))
+            if x_stop <= x_start + 1:
+                x_start, x_stop = 0, n_pts
+
+        if is_time and stim_times_s is not None and len(stim_times_s) >= ch_n_sweeps:
+            rel_times = stim_times_s[:ch_n_sweeps] - t_selected
+            if has_ranges and y_max_v > y_min_v and not (y_min_v == 0.0 and y_max_v == 1.0):
+                t_pad = max(0.5, (y_max_v - y_min_v) * 0.25)
+                start = int(np.searchsorted(rel_times, y_min_v - t_pad, side="left"))
+                stop = int(np.searchsorted(rel_times, y_max_v + t_pad, side="right"))
+                start = max(0, min(start, ch_n_sweeps))
+                stop = max(0, min(stop, ch_n_sweeps))
+                if stop <= start:
+                    start, stop = 0, ch_n_sweeps
+            else:
+                start, stop = 0, ch_n_sweeps
+            sweep_indices = np.arange(start, stop, dtype=np.int64)
+            y_baselines = rel_times[start:stop].astype(np.float64)
+        else:
+            if has_ranges and y_max_v > y_min_v and not (y_min_v == 0.0 and y_max_v == 1.0):
+                y_pad = max(10, int(abs(y_max_v - y_min_v) * 0.25))
+                start = max(0, int(np.floor(y_min_v - y_pad)))
+                stop = min(ch_n_sweeps, int(np.ceil(y_max_v + y_pad)))
+                if stop <= start:
+                    start, stop = 0, ch_n_sweeps
+            else:
+                start, stop = 0, ch_n_sweeps
+            sweep_indices = np.arange(start, stop, dtype=np.int64)
+            y_baselines = sweep_indices.astype(np.float64)
+
+        # Separate active sweep from background sweeps and cap background line count
+        MAX_BG_LINES = 160
+        MAX_X_BINS = 800
+        active_in_slice = start <= cur_stim < stop
+
+        bg_mask = sweep_indices != cur_stim
+        bg_indices = sweep_indices[bg_mask]
+        bg_baselines = y_baselines[bg_mask]
+        if len(bg_indices) > MAX_BG_LINES:
+            step = int(np.ceil(len(bg_indices) / MAX_BG_LINES))
+            bg_indices = bg_indices[::step]
+            bg_baselines = bg_baselines[::step]
+
+        n_x = x_stop - x_start
+        if len(bg_indices) > 0 and n_x > 0:
+            sub = np.asarray(erp_mag[bg_indices, x_start:x_stop], dtype=np.float32)
+            np.nan_to_num(sub, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            if n_x > 2 * MAX_X_BINS:
+                bin_sz = n_x // MAX_X_BINS
+                n_bins = n_x // bin_sz
+                usable = n_bins * bin_sz
+                reshaped = sub[:, :usable].reshape(len(bg_indices), n_bins, bin_sz)
+                y_dec = np.empty((len(bg_indices), n_bins * 2), dtype=np.float32)
+                y_dec[:, 0::2] = reshaped.min(axis=2)
+                y_dec[:, 1::2] = reshaped.max(axis=2)
+                x_coords = np.linspace(
+                    float(x_start), float(x_start + usable - 1), n_bins * 2, dtype=np.float32
+                )
+            else:
+                y_dec = sub
+                x_coords = np.arange(x_start, x_stop, dtype=np.float32)
+
+            y_dec = y_dec * np.float32(-eff_scale) + bg_baselines[:, None].astype(np.float32)
+            n_bg, n_cols = y_dec.shape
+            x_flat = np.broadcast_to(x_coords, (n_bg, n_cols)).ravel()
+            y_flat = y_dec.ravel()
+            conn = np.ones((n_bg, n_cols), dtype=bool)
+            conn[:, -1] = False
+            panel.lines_curve.setData(
+                x_flat,
+                y_flat,
+                pen=pg.mkPen(color=(150, 150, 150), width=1),
+                connect=conn.ravel(),
+                skipFiniteCheck=True,
+            )
+        else:
+            panel.lines_curve.clear()
+
+        # Active sweep curve (purple)
+        if active_in_slice and 0 <= cur_stim < ch_n_sweeps and n_x > 0:
+            act_sub = np.asarray(erp_mag[cur_stim, x_start:x_stop], dtype=np.float32)
+            np.nan_to_num(act_sub, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            act_baseline = float(
+                stim_times_s[cur_stim] - t_selected
+                if is_time and stim_times_s is not None and cur_stim < len(stim_times_s)
+                else cur_stim
+            )
+            if n_x > 2 * MAX_X_BINS:
+                bin_sz = n_x // MAX_X_BINS
+                n_bins = n_x // bin_sz
+                usable = n_bins * bin_sz
+                reshaped = act_sub[:usable].reshape(n_bins, bin_sz)
+                act_y = np.empty(n_bins * 2, dtype=np.float32)
+                act_y[0::2] = reshaped.min(axis=1)
+                act_y[1::2] = reshaped.max(axis=1)
+                act_x = np.linspace(
+                    float(x_start), float(x_start + usable - 1), n_bins * 2, dtype=np.float32
+                )
+            else:
+                act_y = act_sub
+                act_x = np.arange(x_start, x_stop, dtype=np.float32)
+            act_y = act_y * np.float32(-eff_scale) + np.float32(act_baseline)
+            panel.active_sweep_curve.setData(
+                act_x,
+                act_y,
+                pen=pg.mkPen(color="purple", width=2),
+                skipFiniteCheck=True,
+            )
+            panel.active_sweep_curve.setVisible(True)
+        else:
+            panel.active_sweep_curve.setVisible(False)
+
+        # Spike latency waveform highlights and peak dot (cropped to visible X & Y)
+        hl_x = []
+        hl_y = []
+        scat_pts = []
+        target_unit_idx = self.get_target_unit_idx()
+        if (
+            self.includeUnitCheckbox.isChecked()
+            and self.state is not None
+            and 0 <= target_unit_idx < len(self.state.spike_groups)
+        ):
+            ug = self.state.spike_groups[target_unit_idx]
+            idx_arr = getattr(ug, "idx_arr", None)
+            r = 20
+            if idx_arr is not None:
+                max_u = min(stop, len(idx_arr))
+                hl_sweeps = bg_indices if len(sweep_indices) > MAX_BG_LINES else sweep_indices
+                if active_in_slice and cur_stim not in hl_sweeps:
+                    hl_sweeps = np.append(hl_sweeps, cur_stim)
+                for s_idx in hl_sweeps:
+                    s_int = int(s_idx)
+                    if s_int >= max_u:
+                        continue
+                    entry = idx_arr[s_int]
+                    if entry is None:
+                        continue
+                    sample_no = int(entry[0])
+                    if sample_no < 0 or sample_no >= n_pts:
+                        continue
+                    if sample_no + r < x_start or sample_no - r > x_stop:
+                        continue
+                    r_start = max(0, sample_no - r)
+                    r_end = min(n_pts, sample_no + r)
+                    baseline = float(
+                        stim_times_s[s_int] - t_selected
+                        if is_time and stim_times_s is not None and s_int < len(stim_times_s)
+                        else s_int
+                    )
+                    seg_x = np.arange(r_start, r_end, dtype=np.float32)
+                    seg_y = (erp_mag[s_int, r_start:r_end] * -eff_scale) + baseline
+                    hl_x.append(np.append(seg_x, np.nan))
+                    hl_y.append(np.append(seg_y, np.nan))
+                    scat_pts.append((sample_no, (float(erp_mag[s_int, sample_no]) * -eff_scale) + baseline))
+
+        if hl_x:
+            panel.highlight_segments.setData(
+                np.concatenate(hl_x),
+                np.concatenate(hl_y),
+                pen=pg.mkPen(color="red", width=2),
+                connect="finite",
+            )
+            panel.highlight_segments.setVisible(True)
+        else:
+            panel.highlight_segments.setVisible(False)
+            panel.highlight_segments.clear()
+
+        if scat_pts:
+            pts_arr = np.array(scat_pts, dtype=np.float64)
+            panel.points_scatter.setData(
+                x=pts_arr[:, 0],
+                y=pts_arr[:, 1],
+                symbol="o",
+                size=8,
+                brush=pg.mkBrush("black"),
+            )
+            panel.points_scatter.setVisible(True)
+        else:
+            self._clear_scatter_item(panel.points_scatter)
+
+    @quiet_fail
+    def _update_lines_panels(self):
+        """Lightweight refresh for panels currently in 'lines' mode (used on zoom/pan/scale)."""
+        if self.state is None or self.state.event_signal is None:
+            return
+        stim_times_s = self._get_stim_times_s()
+        is_time = (
+            getattr(self, "y_axis_mode", "sweep") == "time"
+            and stim_times_s is not None
+            and len(stim_times_s) > 0
+        )
+        n_ev = max(len(self.state.event_signal), 1)
+        cur_stim = min(max(0, self.state.stimno if self.state.stimno is not None else 0), n_ev - 1)
+        t_selected = stim_times_s[cur_stim] if is_time and cur_stim < len(stim_times_s) else 0.0
+
+        for panel in self.channel_panels:
+            if self.get_panel_mode(panel) != "lines" or not panel.channel_name:
+                continue
+            erp = self.get_channel_erp_signal(panel.channel_name)
+            if erp is None or len(erp) == 0:
+                continue
+            erp_mag = erp.magnitude if hasattr(erp, "magnitude") else erp
+            panel.has_data = True
+            panel.empty_text_item.setVisible(False)
+            self._render_panel_lines(panel, erp_mag, cur_stim, is_time, stim_times_s, t_selected)
 
     @quiet_fail
     def setup_figure(self):
@@ -2910,11 +3230,6 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         elif self.state.event_signal is not None:
             n_sweeps = max(len(self.state.event_signal), 1)
 
-        y_range = self.main_plot.viewRange()[1]
-        y_min = min(y_range)
-        y_max = max(y_range)
-        pad = max(10, int(abs(y_max - y_min) * 0.15))
-
         stim_times_s = self._get_stim_times_s()
         is_time = getattr(self, "y_axis_mode", "sweep") == "time" and stim_times_s is not None and len(stim_times_s) > 0
         cur_stim = min(max(0, self.state.stimno if self.state.stimno is not None else 0), n_sweeps - 1)
@@ -2933,9 +3248,9 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 panel.lines_curve.setVisible(False)
                 panel.active_sweep_curve.setVisible(False)
                 panel.highlight_segments.setVisible(False)
-                panel.points_scatter.setVisible(False)
+                self._clear_scatter_item(panel.points_scatter)
                 panel.stim_line.setVisible(False)
-                panel.tracked_unit_scatter.clear()
+                self._clear_scatter_item(panel.tracked_unit_scatter)
 
                 msg = "(Empty Screen)" if not ch_name else f"No data: {ch_name}"
                 panel.empty_text_item.setText(msg)
@@ -2947,7 +3262,12 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             panel.empty_text_item.setVisible(False)
 
             erp_mag = erp.magnitude if hasattr(erp, "magnitude") else erp
-            std_val = np.std(erp_mag)
+            if erp_mag.size > 500_000:
+                r_step = max(1, erp_mag.shape[0] // 200)
+                c_step = max(1, erp_mag.shape[1] // 2000)
+                std_val = np.std(erp_mag[::r_step, ::c_step])
+            else:
+                std_val = np.std(erp_mag)
             panel.std = float(std_val.magnitude if hasattr(std_val, "magnitude") else std_val) if std_val > 0 else 1.0
             if i == 0:
                 self.std = panel.std
@@ -2960,191 +3280,43 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 vmax = panel.std * self.upperSpinBox.value()
 
             ch_n_sweeps, n_pts = erp_mag.shape
+            panel_mode = self.get_panel_mode(panel)
 
-            if self.mode == "heatmap":
+            if panel_mode == "heatmap":
                 panel.lines_curve.setVisible(False)
                 panel.active_sweep_curve.setVisible(False)
                 panel.highlight_segments.setVisible(False)
-                panel.points_scatter.setVisible(False)
+                self._clear_scatter_item(panel.points_scatter)
                 panel.img_item.setVisible(True)
                 panel.stim_line.setVisible(True)
 
                 if is_time:
-                    if getattr(self, "fixed_height", False):
-                        time_window_s = float(getattr(self, "time_window_s", 10.0))
-                        post_s = float(getattr(self, "post_seconds", 0.0))
-                        t_min = t_selected - time_window_s
-                        t_max = t_selected + post_s
-                        start = int(np.searchsorted(stim_times_s[:ch_n_sweeps], t_min, side="left"))
-                        stop = int(np.searchsorted(stim_times_s[:ch_n_sweeps], t_max, side="right"))
-                        start = max(0, min(start, cur_stim))
-                        stop = max(cur_stim + 1, min(stop, ch_n_sweeps))
-
-                        span = max(time_window_s + post_s, 0.1)
-                        n_bins = int(np.clip(span / 0.02, 100, 1000))
-                        dt = span / n_bins
-                        time_raster = np.zeros((n_bins, n_pts), dtype=np.float32)
-                        for k in range(start, stop):
-                            t_k = stim_times_s[k]
-                            bin_idx = int(np.clip(np.floor((t_k - t_min) / dt), 0, n_bins - 1))
-                            time_raster[bin_idx] = erp_mag[k]
-                            if bin_idx + 1 < n_bins and np.all(time_raster[bin_idx + 1] == 0):
-                                time_raster[bin_idx + 1] = erp_mag[k]
-
-                        panel.img_item.setImage(time_raster, autoLevels=False, levels=(vmin, max(vmin + 0.001, vmax)))
-                        panel.img_item.setRect(QRectF(0, -time_window_s, n_pts, span))
-                        panel.stim_line.setValue(0.0)
-                    else:
-                        t_start = stim_times_s[0] - t_selected
-                        t_end = stim_times_s[-1] - t_selected
-                        span = max(t_end - t_start, 0.1)
-                        panel.img_item.setImage(erp_mag, autoLevels=False, levels=(vmin, max(vmin + 0.001, vmax)))
-                        panel.img_item.setRect(QRectF(0, t_start, n_pts, span))
-                        panel.stim_line.setValue(0.0)
+                    t_start = stim_times_s[0] - t_selected
+                    t_end = stim_times_s[-1] - t_selected
+                    span = max(t_end - t_start, 0.1)
+                    panel.img_item.setImage(erp_mag, autoLevels=False, levels=(vmin, max(vmin + 0.001, vmax)))
+                    panel.img_item.setRect(QRectF(0, t_start, n_pts, span))
+                    panel.stim_line.setValue(0.0)
                 else:
                     panel.img_item.setImage(erp_mag, autoLevels=False, levels=(vmin, max(vmin + 0.001, vmax)))
                     panel.img_item.setRect(QRectF(0, 0, erp_mag.shape[1], erp_mag.shape[0]))
                     panel.stim_line.setValue(cur_stim)
 
-            elif self.mode == "lines":
-                panel.img_item.setVisible(False)
-                panel.stim_line.setVisible(False)
-                panel.lines_curve.setVisible(True)
-                panel.active_sweep_curve.setVisible(True)
-                panel.highlight_segments.setVisible(True)
-                panel.points_scatter.setVisible(True)
+            elif panel_mode == "lines":
+                self._render_panel_lines(panel, erp_mag, cur_stim, is_time, stim_times_s, t_selected)
 
-                scale = float(getattr(self, "scale", 1.0))
-                scale_mode = getattr(self, "scale_mode", "std")
-                if scale_mode == "std":
-                    std_val = float(panel.std) if panel.std > 0 else 1.0
-                    eff_scale = scale / (std_val * 8.0)
-                else:
-                    eff_scale = scale
-
-                if is_time:
-                    if getattr(self, "fixed_height", False):
-                        time_window_s = float(getattr(self, "time_window_s", 10.0))
-                        post_s = float(getattr(self, "post_seconds", 0.0))
-                        t_min = t_selected - time_window_s
-                        t_max = t_selected + post_s
-                        start = int(np.searchsorted(stim_times_s[:ch_n_sweeps], t_min, side="left"))
-                        stop = int(np.searchsorted(stim_times_s[:ch_n_sweeps], t_max, side="right"))
-                        start = max(0, min(start, cur_stim))
-                        stop = max(cur_stim + 1, min(stop, ch_n_sweeps))
-                    else:
-                        start = 0
-                        stop = ch_n_sweeps
-                    y_baselines = stim_times_s[start:stop] - t_selected
-                    active_idx = cur_stim - start
-                else:
-                    if getattr(self, "fixed_height", False):
-                        pre = int(getattr(self, "n_lines_pre", 5))
-                        post = int(getattr(self, "n_lines_post", 5))
-                        start = max(cur_stim - pre, 0)
-                        stop = min(start + pre + post + 1, ch_n_sweeps)
-                    else:
-                        slice_start = max(0, int(np.floor(y_min - pad)))
-                        slice_stop = min(ch_n_sweeps, int(np.ceil(y_max + pad)))
-                        if slice_stop <= slice_start:
-                            slice_start = 0
-                            slice_stop = ch_n_sweeps
-                        start = slice_start
-                        stop = slice_stop
-                    y_baselines = np.arange(start, stop, dtype=float)
-                    active_idx = cur_stim - start if start <= cur_stim < stop else -1
-
-                dpts = erp_mag[start:stop]
-                n_display = len(dpts)
-                bg_x_list = []
-                bg_y_list = []
-                active_x = None
-                active_y = None
-                x = np.arange(n_pts)
-
-                for idx in range(n_display):
-                    y = (dpts[idx] * eff_scale * -1.0) + y_baselines[idx]
-                    if idx == active_idx:
-                        active_x = x
-                        active_y = y
-                    else:
-                        bg_x_list.append(np.append(x, np.nan))
-                        bg_y_list.append(np.append(y, np.nan))
-
-                if bg_x_list:
-                    panel.lines_curve.setData(
-                        np.concatenate(bg_x_list), np.concatenate(bg_y_list),
-                        pen=pg.mkPen(color=(150, 150, 150), width=1), connect="finite"
-                    )
-                else:
-                    panel.lines_curve.clear()
-
-                if active_x is not None:
-                    panel.active_sweep_curve.setData(
-                        active_x, active_y,
-                        pen=pg.mkPen(color="purple", width=2)
-                    )
-                    panel.active_sweep_curve.setVisible(True)
-                else:
-                    panel.active_sweep_curve.setVisible(False)
-
-                # Spike latency waveform highlights and peak dot
-                hl_x = []
-                hl_y = []
-                scat_pts = []
-                target_unit_idx = self.get_target_unit_idx()
-                if 0 <= target_unit_idx < len(self.state.spike_groups):
-                    ug = self.state.spike_groups[target_unit_idx]
-                    idx_arr = getattr(ug, "idx_arr", None)
-                    r = 20
-                    if idx_arr is not None and len(idx_arr) >= stop:
-                        for s_i, s_idx in enumerate(range(start, stop)):
-                            entry = idx_arr[s_idx]
-                            if entry is None:
-                                continue
-                            sample_no = int(entry[0])
-                            if sample_no < 0 or sample_no >= n_pts:
-                                continue
-                            r_start = max(0, sample_no - r)
-                            r_end = min(n_pts, sample_no + r)
-                            seg_x = np.arange(r_start, r_end)
-                            seg_y = (dpts[s_i][r_start:r_end] * eff_scale * -1.0) + y_baselines[s_i]
-                            hl_x.append(np.append(seg_x, np.nan))
-                            hl_y.append(np.append(seg_y, np.nan))
-                            scat_pts.append((sample_no, (dpts[s_i][sample_no] * eff_scale * -1.0) + y_baselines[s_i]))
-
-                if hl_x:
-                    panel.highlight_segments.setData(
-                        np.concatenate(hl_x), np.concatenate(hl_y),
-                        pen=pg.mkPen(color="red", width=2), connect="finite"
-                    )
-                else:
-                    panel.highlight_segments.clear()
-
-                if scat_pts:
-                    pts_arr = np.array(scat_pts)
-                    panel.points_scatter.setData(
-                        x=pts_arr[:, 0], y=pts_arr[:, 1],
-                        symbol="o", size=8, brush=pg.mkBrush("black")
-                    )
-                else:
-                    panel.points_scatter.clear()
-
-            elif self.mode == "unitonly":
+            elif panel_mode == "unitonly":
                 panel.img_item.setVisible(False)
                 panel.lines_curve.setVisible(False)
                 panel.active_sweep_curve.setVisible(False)
                 panel.highlight_segments.setVisible(False)
-                panel.points_scatter.setVisible(False)
+                self._clear_scatter_item(panel.points_scatter)
                 panel.stim_line.setVisible(False)
 
         if getattr(self, "y_axis_mode", "sweep") == "time":
             self.main_plot.setLabel("left", "Time", units="s")
         else:
             self.main_plot.setLabel("left", "Stimulus #")
-
-        if getattr(self, "fixed_height", False) and self.state and self.state.stimno is not None:
-            self.update_ylim(self.state.stimno)
 
         self._apply_pinned_unit_windows()
         self.plot_curstim_line(self.state.stimno, force=True)
@@ -3167,7 +3339,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self._last_curstim_line = stimNo
         self._last_curstim_mode = self.mode
 
-        if getattr(self, "fixed_height", False) or getattr(self, "y_axis_mode", "sweep") == "time":
+        if getattr(self, "y_axis_mode", "sweep") == "time":
             self.setup_figure()
             return
 
@@ -3175,26 +3347,18 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         sr = self.state.sampling_rate if self.state and self.state.sampling_rate else 10000.0
         pre_samples = int(round(pre_offset_s * sr))
 
+        has_lines_panel = False
         for p in self.channel_panels:
             if hasattr(p, "stim_zero_line") and p.stim_zero_line is not None:
                 p.stim_zero_line.setValue(pre_samples)
                 p.stim_zero_line.setVisible(pre_samples > 0)
             if hasattr(p, "stim_line"):
                 p.stim_line.setValue(stimNo)
-            if self.mode == "lines" and p.has_data and p.channel_name and self.state is not None:
-                ch_erp = self.get_channel_erp_signal(p.channel_name)
-                if ch_erp is not None and len(ch_erp) > stimNo >= 0:
-                    erp_mag = ch_erp.magnitude if hasattr(ch_erp, "magnitude") else ch_erp
-                    scale = float(getattr(self, "scale", 1.0))
-                    scale_mode = getattr(self, "scale_mode", "std")
-                    if scale_mode == "std":
-                        std_val = float(p.std) if p.std > 0 else 1.0
-                        eff_scale = scale / (std_val * 8.0)
-                    else:
-                        eff_scale = scale
-                    y = (erp_mag[stimNo] * eff_scale * -1.0) + stimNo
-                    x = np.arange(len(y))
-                    p.active_sweep_curve.setData(x, y, pen=pg.mkPen(color="purple", width=2))
+            if self.get_panel_mode(p) == "lines" and p.has_data and p.channel_name and self.state is not None:
+                has_lines_panel = True
+
+        if has_lines_panel:
+            self._update_lines_panels()
 
         for sp in self.summary_panels.values():
             if hasattr(sp, "stim_line") and sp.stim_line is not None:
@@ -3253,6 +3417,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         candidate_arr = np.array(candidate_pts) if candidate_pts else np.empty((0, 2))
 
         for panel_idx, panel in enumerate(self.channel_panels):
+            tracked_alpha, other_alpha = self._unit_overlay_alphas(panel)
             for item in panel.legend_items:
                 try:
                     panel.plot.removeItem(item)
@@ -3270,10 +3435,9 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     panel.empty_text_item.setVisible(False)
 
             if not panel.has_data:
-                panel.tracked_unit_scatter.clear()
+                self._clear_scatter_item(panel.tracked_unit_scatter)
                 for scat in panel.other_unit_scatters:
-                    scat.clear()
-                    scat.setVisible(False)
+                    self._clear_scatter_item(scat)
                 continue
 
             # 1. Other Units
@@ -3288,7 +3452,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                             size=8,
                             symbol="s",
                             pen=None,
-                            brush=pg.mkBrush(*c, 200),
+                            brush=pg.mkBrush(*c, other_alpha),
                         )
                         scat.setVisible(True)
                     else:
@@ -3298,7 +3462,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                             size=8,
                             symbol="s",
                             pen=None,
-                            brush=pg.mkBrush(*c, 200),
+                            brush=pg.mkBrush(*c, other_alpha),
                         )
                         panel.plot.addItem(scat)
                         panel.other_unit_scatters.append(scat)
@@ -3311,10 +3475,9 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                         panel.legend_items.append(lbl)
 
             for idx_unused in range(other_idx, len(panel.other_unit_scatters)):
-                panel.other_unit_scatters[idx_unused].clear()
-                panel.other_unit_scatters[idx_unused].setVisible(False)
+                self._clear_scatter_item(panel.other_unit_scatters[idx_unused])
 
-            # 2. Tracked Unit (Red)
+            # 2. Tracked Unit (Red translucent highlight)
             if has_tracked and len(tracked_arr) > 0:
                 panel.tracked_unit_scatter.setData(
                     x=tracked_arr[:, 0],
@@ -3322,7 +3485,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     size=10,
                     symbol="s",
                     pen=None,
-                    brush=pg.mkBrush(255, 0, 0, 220),
+                    brush=pg.mkBrush(255, 0, 0, tracked_alpha),
                 )
                 panel.tracked_unit_scatter.setVisible(True)
 
@@ -3333,7 +3496,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     panel.plot.addItem(lbl)
                     panel.legend_items.append(lbl)
             else:
-                panel.tracked_unit_scatter.clear()
+                self._clear_scatter_item(panel.tracked_unit_scatter)
 
             # 3. Candidate preview (amber open circles + dashed latency band)
             show_candidate = (
@@ -3356,12 +3519,18 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 panel.candidate_band.setRegion((center - half, center + half))
                 panel.candidate_band.setVisible(True)
             else:
-                panel.candidate_scatter.clear()
-                panel.candidate_scatter.setVisible(False)
+                self._clear_scatter_item(panel.candidate_scatter)
                 panel.candidate_band.setVisible(False)
+
+        if hasattr(self, "glw") and self.glw is not None and self.glw.viewport() is not None:
+            self.glw.viewport().update()
 
     def render(self):
         self.plot_spikegroups()
+        if self._has_any_panel_in_mode("lines"):
+            self._update_lines_panels()
+        if hasattr(self, "glw") and self.glw is not None and self.glw.viewport() is not None:
+            self.glw.viewport().update()
 
     def _sync_right_axis_data(self, force: bool = False):
         """Synchronously compute right axis summary line data for both static and streaming sessions."""
@@ -4079,9 +4248,9 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                         idx = self.scale_mode_combo.findText(mode)
                         if idx >= 0:
                             self.scale_mode_combo.setCurrentIndex(idx)
-                    if self.mode == "lines":
+                    if self._has_any_panel_in_mode("lines"):
                         needs_setup = True
-                    else:
+                    if self._has_any_panel_in_mode("heatmap"):
                         needs_levels = True
 
             if "color_scale" in settings and settings["color_scale"] is not None:
@@ -4103,7 +4272,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     self.scale = sc
                     with QSignalBlocker(self.scale_spinner):
                         self.scale_spinner.setValue(sc)
-                    if self.mode == "lines":
+                    if self._has_any_panel_in_mode("lines"):
                         needs_setup = True
 
             if "x_range" in settings and settings["x_range"] is not None:
@@ -4114,8 +4283,8 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                         self.main_plot.setXRange(x0, x1, padding=0)
 
             if needs_setup:
-                self.setup_figure()
-            elif needs_levels:
+                self._update_lines_panels()
+            if needs_levels:
                 self.updateAll()
         finally:
             self._applying_shared_visuals = False
@@ -4128,14 +4297,10 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             "xlim": x_range,
             "yrange": abs(y_range[1] - y_range[0]),
             "mode": self.mode,
+            "include_unit": self.includeUnitCheckbox.isChecked(),
             "include_all_units": self.includeAllUnitsCheckBox.isChecked(),
             "lock_to_stim": self.lock_to_stim,
-            "fixed_height": getattr(self, "fixed_height", False),
             "y_axis_mode": getattr(self, "y_axis_mode", "sweep"),
-            "n_lines_pre": getattr(self, "n_lines_pre", 5),
-            "n_lines_post": getattr(self, "n_lines_post", 5),
-            "time_window_s": getattr(self, "time_window_s", 10.0),
-            "post_seconds": getattr(self, "post_seconds", 0.0),
             "scale": getattr(self, "scale", 1.0),
             "scale_mode": getattr(self, "scale_mode", "std"),
             "link_x_axis": getattr(self, "link_x_axis", True),
@@ -4144,6 +4309,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             "displayed_channels": list(self.displayed_channels),
             "right_plots": dict(self.rightPlots),
             "show_max": self.toggleMaxMeanButton.isChecked(),
+            "panel_modes": {p.slot_idx: p.mode for p in self.channel_panels if getattr(p, "mode", None) is not None},
             "pinned_units": {p.slot_idx: p.pinned_unit_idx for p in self.channel_panels if getattr(p, "pinned_unit_idx", None) is not None},
             "window_groups": {p.slot_idx: p.window_group for p in self.channel_panels if getattr(p, "window_group", None) is not None},
             "window_widths": {p.slot_idx: p.window_width_ms for p in self.channel_panels},
@@ -4190,12 +4356,6 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     self.scale_mode_combo.blockSignals(True)
                     self.scale_mode_combo.setCurrentIndex(idx)
                     self.scale_mode_combo.blockSignals(False)
-        if "fixed_height" in values:
-            self.fixed_height = bool(values["fixed_height"])
-            if hasattr(self, "fixed_height_checkbox"):
-                self.fixed_height_checkbox.blockSignals(True)
-                self.fixed_height_checkbox.setChecked(self.fixed_height)
-                self.fixed_height_checkbox.blockSignals(False)
         if "y_axis_mode" in values:
             self.y_axis_mode = values["y_axis_mode"]
             if hasattr(self, "y_axis_combo"):
@@ -4204,24 +4364,12 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     self.y_axis_combo.blockSignals(True)
                     self.y_axis_combo.setCurrentIndex(idx)
                     self.y_axis_combo.blockSignals(False)
-        if "n_lines_pre" in values:
-            self.n_lines_pre = int(values["n_lines_pre"])
-            if hasattr(self, "pre_spinner"):
-                self.pre_spinner.setValue(self.n_lines_pre)
-        if "n_lines_post" in values:
-            self.n_lines_post = int(values["n_lines_post"])
-            if hasattr(self, "post_spinner"):
-                self.post_spinner.setValue(self.n_lines_post)
-        if "time_window_s" in values:
-            self.time_window_s = float(values["time_window_s"])
-            if hasattr(self, "time_window_spinner"):
-                self.time_window_spinner.setValue(self.time_window_s)
-        if "post_seconds" in values:
-            self.post_seconds = float(values["post_seconds"])
         if "link_x_axis" in values:
             self.link_x_axis = bool(values["link_x_axis"])
             if hasattr(self, "link_x_checkbox"):
                 self.link_x_checkbox.setChecked(self.link_x_axis)
+        if "include_unit" in values:
+            self.includeUnitCheckbox.setChecked(values["include_unit"])
         if "include_all_units" in values:
             self.includeAllUnitsCheckBox.setChecked(values["include_all_units"])
         if "lock_to_stim" in values:
@@ -4234,7 +4382,18 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             cur = max(self.state.stimno - abs(values["yrange"]) / 2, 0)
             self.main_plot.setYRange(cur, cur + abs(values["yrange"]), padding=0)
 
-        # Restore per-panel pinning / grouping
+        # Ensure channel_panels matches group_size_n before restoring per-panel options
+        if "group_size_n" in values or "displayed_channels" in values:
+            self._rebuild_channel_panels()
+
+        # Restore per-panel modes / pinning / grouping
+        if "panel_modes" in values:
+            for s_idx, p_mode in values["panel_modes"].items():
+                s_int = int(s_idx)
+                if 0 <= s_int < len(self.channel_panels) and (
+                    p_mode is None or p_mode in ("heatmap", "lines", "unitonly")
+                ):
+                    self.channel_panels[s_int].mode = p_mode
         if "pinned_units" in values:
             for s_idx, u_idx in values["pinned_units"].items():
                 s_int = int(s_idx)

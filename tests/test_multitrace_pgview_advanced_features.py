@@ -52,69 +52,38 @@ def multichannel_state():
     return state
 
 
-def test_multitrace_pgview_fixed_height_sweep_mode(qtbot, synthetic_state):
-    """Test fixed height toggle, pre/post sweep spinners, and automatic tracking in sweep mode."""
+def test_multitrace_pgview_fixed_height_removed(qtbot, synthetic_state):
+    """Fixed height controls should be removed from MultiTracePGView and legacy keys safely ignored."""
     view = MultiTracePGView(state=synthetic_state)
     qtbot.addWidget(view)
     view.show()
     qtbot.waitExposed(view)
 
-    # Default is not fixed height
-    assert view.fixed_height is False
-    assert view.y_axis_mode == "sweep"
+    assert not hasattr(view, "fixed_height_checkbox")
+    assert not hasattr(view, "fixed_height")
+    assert "fixed_height" not in view.get_settings()
 
-    # Enable fixed height
+    # Legacy layouts containing fixed_height keys should load without raising
     view.set_settings({"fixed_height": True, "n_lines_pre": 3, "n_lines_post": 3})
-    assert view.fixed_height is True
-    assert view.n_lines_pre == 3
-    assert view.n_lines_post == 3
-
-    # Select stimulus #5
-    synthetic_state.setStimNo(5)
-    view.update_ylim(5)
-    y_range = view.main_plot.viewRange()[1]
-
-    # Pre = 3, Post = 3, center = 5: range should span roughly [5 - 3, 5 + 3]
-    start = max(5 - 3, 0)
-    stop = min(start + 3 + 3 + 1, len(synthetic_state.event_signal))
-    assert np.isclose(y_range[0], start - 0.5)
-    assert np.isclose(y_range[1], stop - 0.5)
-
-    # Settings round-trip
-    settings = view.get_settings()
-    assert settings["fixed_height"] is True
-    assert settings["n_lines_pre"] == 3
-    assert settings["n_lines_post"] == 3
+    assert "fixed_height" not in view.get_settings()
 
 
-def test_multitrace_pgview_fixed_height_time_mode_and_click(qtbot, synthetic_state):
-    """Test fixed height in time mode with physical time Y-axis and click-to-select timestamp."""
+def test_multitrace_pgview_time_mode_and_click(qtbot, synthetic_state):
+    """Test physical time Y-axis mode and click-to-select timestamp without fixed height."""
     view = MultiTracePGView(state=synthetic_state)
     qtbot.addWidget(view)
     view.show()
     qtbot.waitExposed(view)
 
-    # Switch to Time mode with fixed height window of 1.0 s
-    view.set_settings({
-        "fixed_height": True,
-        "y_axis_mode": "time",
-        "time_window_s": 0.8,
-        "post_seconds": 0.2,
-    })
+    view.set_settings({"y_axis_mode": "time"})
     view.setup_figure()
 
     assert view.y_axis_mode == "time"
     assert view.main_plot.getAxis("left").labelText == "Time"
 
-    # Current stim is 0 (t = 0.1s)
-    # Move to stimulus #4 (t = 0.9s)
+    # Move to stimulus #4 (t = 0.9s); set visible time range around [-1.0, 0.5]
     synthetic_state.setStimNo(4)
-    view.update_ylim(4)
-
-    y_range = view.main_plot.viewRange()[1]
-    # Y-range top should cover -0.8s
-    assert y_range[0] <= -0.8
-    assert y_range[1] >= 0.2
+    view.main_plot.setYRange(-1.0, 0.5, padding=0)
 
     # Click interaction in Time mode:
     # At t_selected = 0.9s: stimulus #3 was at 0.7s (offset = -0.2s)
@@ -122,6 +91,102 @@ def test_multitrace_pgview_fixed_height_time_mode_and_click(qtbot, synthetic_sta
     ev = DummyPGSceneClickEvent(scene_pt, button=Qt.LeftButton)
     view._on_plot_clicked(ev)
     assert synthetic_state.stimno == 3
+
+
+def test_multitrace_pgview_per_panel_mode_selection_and_persistence(qtbot, multichannel_state):
+    """Each panel in MultiTracePGView can independently select heatmap vs lines mode."""
+    from spikespy.MultiTracePlotManager import MultiTracePlotManager
+
+    view = MultiTracePGView(state=multichannel_state)
+    qtbot.addWidget(view)
+    view.show()
+    qtbot.waitExposed(view)
+
+    view.set_group_size_n(2)
+    view.add_channel_to_display("CH2")
+    assert len(view.channel_panels) == 2
+
+    # Panel 0 stays heatmap, Panel 1 switches to lines via PlotManager
+    manager = MultiTracePlotManager(view=view)
+    qtbot.addWidget(manager)
+    manager.select_plot("channel:1")
+    lines_idx = manager.combo_mode.findData("lines")
+    assert lines_idx >= 0
+    manager.combo_mode.setCurrentIndex(lines_idx)
+
+    p0, p1 = view.channel_panels[0], view.channel_panels[1]
+    assert view.get_panel_mode(p0) == "heatmap"
+    assert view.get_panel_mode(p1) == "lines"
+    assert p0.img_item.isVisible()
+    assert not p0.lines_curve.isVisible()
+    assert not p1.img_item.isVisible()
+    assert p1.lines_curve.isVisible()
+
+    # Both contrast and trace scale controls should be visible in mixed mode
+    assert view.scale_spinner.isVisible()
+    assert view.lowerSpinBox.isVisible()
+
+    # Settings round-trip preserves per-panel mode
+    saved = view.get_settings()
+    assert saved["panel_modes"] == {1: "lines"}
+
+    view2 = MultiTracePGView(state=multichannel_state)
+    qtbot.addWidget(view2)
+    view2.set_settings(saved)
+    assert len(view2.channel_panels) == 2
+    assert view2.get_panel_mode(view2.channel_panels[0]) == "heatmap"
+    assert view2.get_panel_mode(view2.channel_panels[1]) == "lines"
+
+
+def test_multitrace_pgview_lines_mode_fast_zoom_crops_and_decimates(qtbot, synthetic_state):
+    """Lines mode zoom must use lightweight _update_lines_panels, crop X/Y, and decimate wide ranges."""
+    sr = 10000.0
+    total_samples = 400000  # 40s -> ~9,000 samples per sweep
+    sig = neo.AnalogSignal(
+        np.random.randn(total_samples).astype(np.float32),
+        units=pq.mV,
+        sampling_rate=sr * pq.Hz,
+        name="ChFast",
+    )
+    ev = neo.Event(times=np.arange(0.5, 38.0, 0.9) * pq.s, name="Stim")
+    seg = neo.Segment("fast_seg")
+    seg.analogsignals.append(sig)
+    seg.events.append(ev)
+    st = ViewerState()
+    st.segment = seg
+    st.set_data(analog_signal=sig, event_signal=ev, spike_groups=[])
+
+    view = MultiTracePGView(state=st)
+    qtbot.addWidget(view)
+    view.show()
+    qtbot.waitExposed(view)
+
+    view.mode = "lines"
+    view.setup_figure()
+    panel = view.channel_panels[0]
+
+    # Wide view: should decimate horizontally so vertex count per sweep is bounded (<= 1600)
+    x_wide, _ = panel.lines_curve.getData()
+    assert x_wide is not None and len(x_wide) > 0
+    n_sweeps_total = len(st.get_erp())
+    assert len(x_wide) <= n_sweeps_total * 1700
+
+    # Zooming in X must NOT call full setup_figure() and must crop X to the visible window
+    setup_calls = []
+    orig_setup = view.setup_figure
+    view.setup_figure = lambda *a, **kw: (setup_calls.append(1), orig_setup(*a, **kw))
+    try:
+        view.main_plot.setXRange(1000.0, 1500.0, padding=0)
+        view.main_plot.setYRange(5.0, 15.0, padding=0)
+        qtbot.wait(60)
+        assert len(setup_calls) == 0
+
+        x_zoom, _ = panel.lines_curve.getData()
+        assert x_zoom is not None and len(x_zoom) > 0
+        assert float(np.min(x_zoom)) >= 800.0
+        assert float(np.max(x_zoom)) <= 1700.0
+    finally:
+        view.setup_figure = orig_setup
 
 
 def test_multitrace_pgview_line_rendering_upgrades(qtbot, synthetic_state):
