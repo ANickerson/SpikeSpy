@@ -2323,10 +2323,10 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         if "show_template" in values:
             with QSignalBlocker(self.show_template_check):
                 self.show_template_check.setChecked(bool(values["show_template"]))
-        if "xlim" in values:
-            self.main_plot.setXRange(values["xlim"][0], values["xlim"][1], padding=0)
         if "channel_bar" in values and hasattr(self, "channel_bar") and self.channel_bar is not None:
             self.channel_bar.set_settings(values["channel_bar"])
+        if "xlim" in values:
+            self.main_plot.setXRange(values["xlim"][0], values["xlim"][1], padding=0)
         self._update_tracking_controls()
         self._update_template_curve()
 
