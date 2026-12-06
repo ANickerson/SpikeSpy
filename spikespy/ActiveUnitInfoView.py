@@ -385,6 +385,13 @@ class ActiveUnitInfoView(QWidget):
         self.btn_find_similar.clicked.connect(self._on_find_similar_clicked)
         actions_row.addWidget(self.btn_find_similar)
 
+        self.btn_curate_unit = QPushButton("Curate", self)
+        self.btn_curate_unit.setToolTip(
+            "Open Unit Curation to review least consistent spikes and likely missed gaps for this unit"
+        )
+        self.btn_curate_unit.clicked.connect(self._on_curate_unit_clicked)
+        actions_row.addWidget(self.btn_curate_unit)
+
         main_layout.addLayout(actions_row)
         if not self._compact:
             main_layout.addStretch(1)
@@ -1002,6 +1009,8 @@ class ActiveUnitInfoView(QWidget):
             self.btn_track_now,
             self.btn_fill_missing,
             self.btn_rebuild_template,
+            self.btn_find_similar,
+            self.btn_curate_unit,
         ):
             w.setEnabled(enabled)
 
@@ -1045,6 +1054,8 @@ class ActiveUnitInfoView(QWidget):
         self.btn_track_now.setEnabled(False)
         self.btn_fill_missing.setEnabled(False)
         self.btn_rebuild_template.setEnabled(False)
+        self.btn_find_similar.setEnabled(False)
+        self.btn_curate_unit.setEnabled(False)
 
         primary_ch = str(getattr(cand, "channel", "") or "")
         neighbors_list = [
@@ -1591,3 +1602,8 @@ class ActiveUnitInfoView(QWidget):
     @Slot()
     def _on_find_similar_clicked(self) -> None:
         self.find_similar_to_active_unit(channel_scope="all", synchronous=False)
+
+    @Slot()
+    def _on_curate_unit_clicked(self) -> None:
+        if self.state is not None and hasattr(self.state, "request_unit_curation"):
+            self.state.request_unit_curation()

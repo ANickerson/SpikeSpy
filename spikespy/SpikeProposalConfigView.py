@@ -352,15 +352,32 @@ class SpikeProposalConfigView(QWidget):
         triage_row = QHBoxLayout()
         triage_row.setSpacing(6)
         self.btn_accept_candidate = QPushButton(
-            "✓ Accept Selected", self.grp_candidates_preview
+            "✓ Accept", self.grp_candidates_preview
         )
+        self.btn_accept_candidate.setToolTip("Promote the selected proposal into a tracked unit")
         self.btn_accept_candidate.clicked.connect(self._on_accept_selected_clicked)
+        self.btn_accept_and_curate = QPushButton(
+            "✓ Accept && Curate", self.grp_candidates_preview
+        )
+        self.btn_accept_and_curate.setToolTip(
+            "Accept the selected proposal as a live unit and open Unit Curation to review outliers and missed spikes"
+        )
+        self.btn_accept_and_curate.clicked.connect(self._on_accept_and_curate_clicked)
         self.btn_discard_candidate = QPushButton(
-            "✕ Discard Selected", self.grp_candidates_preview
+            "✕ Discard", self.grp_candidates_preview
         )
         self.btn_discard_candidate.clicked.connect(self._on_discard_selected_clicked)
+        self.btn_tweak_algorithm = QPushButton(
+            "⚙ Tweak && Rescan", self.grp_candidates_preview
+        )
+        self.btn_tweak_algorithm.setToolTip(
+            "Edit the algorithm behind the selected proposal (or active assignment) and re-run the scan"
+        )
+        self.btn_tweak_algorithm.clicked.connect(self._on_tweak_algorithm_clicked)
         triage_row.addWidget(self.btn_accept_candidate)
+        triage_row.addWidget(self.btn_accept_and_curate)
         triage_row.addWidget(self.btn_discard_candidate)
+        triage_row.addWidget(self.btn_tweak_algorithm)
         triage_row.addStretch(1)
         self.chk_show_existing_overlaps = QCheckBox(
             "Show existing matches", self.grp_candidates_preview
@@ -1013,10 +1030,43 @@ class SpikeProposalConfigView(QWidget):
         if 0 <= row < len(self._proposal_assignments):
             initial_id = self._proposal_assignments[row].algorithm_id
         dlg = AlgorithmEditorDialog(
-            state=self.state, parent=self, initial_algorithm_id=initial_id
+            state=self.state,
+            parent=self,
+            initial_algorithm_id=initial_id,
+            show_rescan_button=True,
         )
         dlg.exec()
         self._refresh_assignments_table()
+        if getattr(dlg, "rescan_requested", False):
+            self.trigger_scan(synchronous=False)
+
+    def _on_tweak_algorithm_clicked(self) -> None:
+        """Open Algorithm Editor pre-loaded with the selected proposal's algorithm."""
+        if self.state is None:
+            return
+        initial_id: Optional[str] = None
+        cid = self._selected_candidate_id()
+        if cid is not None:
+            cand = self.state.candidate_units.get(int(cid))
+            if cand is not None:
+                cand_aid = str(getattr(cand, "algorithm_id", "") or "").strip()
+                if cand_aid:
+                    initial_id = cand_aid
+        if not initial_id:
+            for a in self._proposal_assignments:
+                if a.enabled and a.algorithm_id:
+                    initial_id = a.algorithm_id
+                    break
+        dlg = AlgorithmEditorDialog(
+            state=self.state,
+            parent=self,
+            initial_algorithm_id=initial_id,
+            show_rescan_button=True,
+        )
+        dlg.exec()
+        self._refresh_assignments_table()
+        if getattr(dlg, "rescan_requested", False):
+            self.trigger_scan(synchronous=False)
 
     # ------------------------------------------------------------------
     # Scan Actions & Candidate Triage
@@ -1124,6 +1174,7 @@ class SpikeProposalConfigView(QWidget):
 
         has_sel = self._selected_candidate_id() is not None
         self.btn_accept_candidate.setEnabled(has_sel)
+        self.btn_accept_and_curate.setEnabled(has_sel)
         self.btn_discard_candidate.setEnabled(has_sel)
         self._update_candidate_reason_label()
 
@@ -1183,6 +1234,7 @@ class SpikeProposalConfigView(QWidget):
         self.state.set_active_candidate(int(cid) if cid is not None else None)
         has_sel = cid is not None
         self.btn_accept_candidate.setEnabled(has_sel)
+        self.btn_accept_and_curate.setEnabled(has_sel)
         self.btn_discard_candidate.setEnabled(has_sel)
         self._update_candidate_reason_label()
 
@@ -1203,6 +1255,17 @@ class SpikeProposalConfigView(QWidget):
         cid = self._selected_candidate_id()
         if cid is not None:
             self.state.accept_candidate(cid)
+
+    @Slot()
+    def _on_accept_and_curate_clicked(self) -> None:
+        if self.state is None:
+            return
+        cid = self._selected_candidate_id()
+        if cid is None:
+            return
+        new_unit_idx = self.state.accept_candidate(cid)
+        if new_unit_idx >= 0 and hasattr(self.state, "request_unit_curation"):
+            self.state.request_unit_curation(new_unit_idx)
 
     @Slot()
     def _on_discard_selected_clicked(self) -> None:
@@ -1243,6 +1306,7 @@ class SpikeProposalConfigView(QWidget):
                         break
         has_sel = self._selected_candidate_id() is not None
         self.btn_accept_candidate.setEnabled(has_sel)
+        self.btn_accept_and_curate.setEnabled(has_sel)
         self.btn_discard_candidate.setEnabled(has_sel)
         self._update_candidate_reason_label()
 

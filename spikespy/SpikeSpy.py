@@ -105,6 +105,7 @@ from .ChannelGroupContainer import ChannelGroupContainerView
 from .ViewSettingsPanel import ViewSettingsPanel
 from .ActiveUnitInfoView import ActiveUnitInfoView
 from .SpikeProposalConfigView import SpikeProposalConfigView
+from .UnitCurationView import UnitCurationView
 from .ChannelPurposeView import ChannelPurposeWidget, ChannelPurposeDialog
 from .helpers import apply_top_bars_visibility, notify_view_selected
 from .dsp.detectors import (
@@ -148,6 +149,7 @@ window_options = {
     "ViewSettings": ViewSettingsPanel,
     "ActiveUnitInfo": ActiveUnitInfoView,
     "SpikeProposalConfig": SpikeProposalConfigView,
+    "UnitCuration": UnitCurationView,
 }
 if _has_pg:
     window_options.update(
@@ -1168,6 +1170,33 @@ class MdiView(QMainWindow):
                 return dw.widget()
         return self.newWindow("SpikeProposalConfig", pos=QtAds.RightDockWidgetArea)
 
+    def open_or_show_unit_curation(self):
+        """Opens or activates the UnitCurationView dock panel."""
+        for dw in self.dock_manager.dockWidgets():
+            if isinstance(dw.widget(), UnitCurationView):
+                if dw.isClosed():
+                    dw.toggleView(True)
+                    if dw.dockAreaWidget() is None:
+                        self.dock_manager.addDockWidget(QtAds.RightDockWidgetArea, dw)
+                dw.show()
+                dw.raise_()
+                if dw.dockAreaWidget() is not None:
+                    try:
+                        dw.dockAreaWidget().setCurrentDockWidget(dw)
+                    except Exception:
+                        pass
+                if hasattr(dw, "setAsCurrentTab") and callable(getattr(dw, "setAsCurrentTab")):
+                    try:
+                        dw.setAsCurrentTab()
+                    except Exception:
+                        pass
+                try:
+                    dw.widget().refresh()
+                except Exception:
+                    pass
+                return dw.widget()
+        return self.newWindow("UnitCuration", pos=QtAds.RightDockWidgetArea)
+
     def open_or_show_view_settings_panel(
         self, reveal_if_collapsed: bool = True, switch_tab: bool = True
     ):
@@ -1689,6 +1718,9 @@ class MdiView(QMainWindow):
 
         if hasattr(self.state, "onNavModeChanged"):
             self.state.onNavModeChanged.connect(self._sync_mouse_mode_toolbar)
+            self.state.onUnitCurationRequested.connect(
+                lambda _idx: self.open_or_show_unit_curation()
+            )
             self._sync_mouse_mode_toolbar(self.state.get_nav_mode())
 
         # 4. Mode Switcher & Live Cockpit Telemetry / Transport Bar

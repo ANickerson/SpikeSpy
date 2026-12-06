@@ -754,6 +754,16 @@ class ViewerState(QObject):
     onChannelRolesChanged = Signal()
     onLiveTelemetryChanged = Signal(dict)
     onNavModeChanged = Signal(str)
+    onUnitCurationRequested = Signal(int)
+
+    def request_unit_curation(self, unit_idx: Optional[int] = None) -> int:
+        idx = int(self.cur_spike_group if unit_idx is None else unit_idx)
+        if 0 <= idx < len(self.spike_groups):
+            if idx != self.cur_spike_group:
+                self.setUnitGroup(idx)
+            self.onUnitCurationRequested.emit(idx)
+            return idx
+        return -1
 
     @staticmethod
     def _default_visual_settings() -> Dict[str, Any]:

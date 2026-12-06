@@ -218,6 +218,7 @@ class AlgorithmEditorWidget(QWidget):
         state: ViewerState,
         parent: Optional[QWidget] = None,
         initial_algorithm_id: Optional[str] = None,
+        initial_validation_unit_idx: Optional[int] = None,
     ) -> None:
         super().__init__(parent)
         self.state = state
@@ -372,10 +373,12 @@ class AlgorithmEditorWidget(QWidget):
         right_layout.addWidget(val_frame)
 
         splitter.setSizes([230, 470])
-        self._refresh_validation_units()
+        self._refresh_validation_units(select_unit_idx=initial_validation_unit_idx)
         self.refresh_list(select_id=initial_algorithm_id)
 
-    def _refresh_validation_units(self) -> None:
+    def _refresh_validation_units(
+        self, select_unit_idx: Optional[int] = None
+    ) -> None:
         with QSignalBlocker(self.combo_val_unit):
             self.combo_val_unit.clear()
             for idx, sg in enumerate(getattr(self.state, "spike_groups", None) or []):
@@ -387,8 +390,19 @@ class AlgorithmEditorWidget(QWidget):
                 name = getattr(getattr(sg, "event", None), "name", None) or f"unit_{idx}"
                 ch = getattr(sg, "channel", "") or getattr(sg, "tracking_channel", "") or "CH0"
                 self.combo_val_unit.addItem(f"{name} ({ch}, {n_spikes} spikes)", idx)
+            if select_unit_idx is not None:
+                cidx = self.combo_val_unit.findData(int(select_unit_idx))
+                if cidx >= 0:
+                    self.combo_val_unit.setCurrentIndex(cidx)
         has_units = self.combo_val_unit.count() > 0
         self.btn_run_validation.setEnabled(has_units)
+
+    def select_validation_unit(self, unit_idx: int) -> bool:
+        cidx = self.combo_val_unit.findData(int(unit_idx))
+        if cidx >= 0:
+            self.combo_val_unit.setCurrentIndex(cidx)
+            return True
+        return False
 
     def run_validation(self) -> Optional[Dict[str, Any]]:
         if not self._current_algo_id or self.combo_val_unit.count() == 0:
@@ -703,21 +717,44 @@ class AlgorithmEditorDialog(QDialog):
         state: ViewerState,
         parent: Optional[QWidget] = None,
         initial_algorithm_id: Optional[str] = None,
+        initial_validation_unit_idx: Optional[int] = None,
+        show_rescan_button: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Spike Detection Algorithms")
         self.resize(740, 520)
+        self.rescan_requested: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
         self.editor = AlgorithmEditorWidget(
-            state=state, parent=self, initial_algorithm_id=initial_algorithm_id
+            state=state,
+            parent=self,
+            initial_algorithm_id=initial_algorithm_id,
+            initial_validation_unit_idx=initial_validation_unit_idx,
         )
         layout.addWidget(self.editor, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        if show_rescan_button:
+            self.btn_apply_rescan = QPushButton("▶ Apply && Rescan", self)
+            self.btn_apply_rescan.setToolTip(
+                "Close editor and re-run proposal scan with the updated algorithm"
+            )
+            self.btn_apply_rescan.clicked.connect(self._on_apply_rescan)
+            btn_row.addWidget(self.btn_apply_rescan)
+        else:
+            self.btn_apply_rescan = None
 
         buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
         buttons.rejected.connect(self.accept)
         buttons.accepted.connect(self.accept)
-        layout.addWidget(buttons)
+        btn_row.addWidget(buttons)
+        layout.addLayout(btn_row)
+
+    def _on_apply_rescan(self) -> None:
+        self.rescan_requested = True
+        self.accept()
