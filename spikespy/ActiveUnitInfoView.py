@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .AlgorithmEditorDialog import AlgorithmEditorDialog
 from .ChannelGroupBar import ChannelGroupDialog
 from .dsp.detectors import DetectorParamSpec, SpikeDetectorRegistry
 from .helpers import qsignal_throttle
@@ -42,6 +43,7 @@ SET2_COLORS = [
 ]
 
 _CORE_PARAM_NAMES = {"window_ms", "window_size", "threshold", "max_skip", "track_limit"}
+_PIPELINE_PREFIX = "pipeline:"
 
 FIBRE_TYPE_PRESETS = [
     "",
@@ -283,10 +285,28 @@ class ActiveUnitInfoView(QWidget):
         self.chk_auto_track.toggled.connect(self._on_tracking_params_changed)
         tr_form.addRow(self.chk_auto_track)
 
+        algo_row = QHBoxLayout()
+        algo_row.setSpacing(4)
         self.combo_algorithm = QComboBox(self.grp_tracking)
         self.refresh_algorithms()
         self.combo_algorithm.currentIndexChanged.connect(self._on_algorithm_changed)
-        tr_form.addRow("Algorithm:", self.combo_algorithm)
+        algo_row.addWidget(self.combo_algorithm, 1)
+        self.btn_edit_algorithms = QPushButton("Edit…", self.grp_tracking)
+        self.btn_edit_algorithms.setToolTip(
+            "Create or edit reusable multi-step spike detection algorithms"
+        )
+        self.btn_edit_algorithms.clicked.connect(self._open_algorithm_editor)
+        algo_row.addWidget(self.btn_edit_algorithms)
+        tr_form.addRow("Algorithm:", algo_row)
+
+        self.lbl_pipeline_summary = QLabel("", self.grp_tracking)
+        self.lbl_pipeline_summary.setWordWrap(True)
+        self.lbl_pipeline_summary.setStyleSheet(
+            "color: #334155; background: #f8fafc; border: 1px solid #cbd5e1; "
+            "border-radius: 4px; padding: 3px 6px; font-size: 11px;"
+        )
+        self.lbl_pipeline_summary.setVisible(False)
+        tr_form.addRow(self.lbl_pipeline_summary)
 
         self.spin_window_ms = QDoubleSpinBox(self.grp_tracking)
         self.spin_window_ms.setRange(0.1, 500.0)
@@ -357,6 +377,14 @@ class ActiveUnitInfoView(QWidget):
         self.btn_rebuild_template.clicked.connect(self._on_rebuild_template_clicked)
         actions_row.addWidget(self.btn_rebuild_template)
 
+        self.btn_find_similar = QPushButton("Find Similar", self)
+        self.btn_find_similar.setToolTip(
+            "Build a tailored detection algorithm from this unit's SNR, polarity, waveform, "
+            "and drift, and scan for similar units"
+        )
+        self.btn_find_similar.clicked.connect(self._on_find_similar_clicked)
+        actions_row.addWidget(self.btn_find_similar)
+
         main_layout.addLayout(actions_row)
         if not self._compact:
             main_layout.addStretch(1)
@@ -422,7 +450,40 @@ class ActiveUnitInfoView(QWidget):
                     )
                 except (TypeError, RuntimeError):
                     pass
+            if hasattr(self.state, "onAlgorithmLibraryChanged"):
+                try:
+                    self.state.onAlgorithmLibraryChanged.connect(
+                        self._on_algorithm_library_changed
+                    )
+                    self._state_connections.append(
+                        (
+                            self.state.onAlgorithmLibraryChanged,
+                            self._on_algorithm_library_changed,
+                        )
+                    )
+                except (TypeError, RuntimeError):
+                    pass
+        self.refresh_algorithms()
         self._update_offline_mode_ui()
+        self.sync_from_unit()
+
+    @Slot()
+    def _on_algorithm_library_changed(self) -> None:
+        self.refresh_algorithms()
+        self.sync_from_unit()
+
+    def _open_algorithm_editor(self) -> None:
+        if self.state is None:
+            return
+        cur = self.get_selected_algorithm()
+        initial_id = (
+            cur[len(_PIPELINE_PREFIX) :] if cur.startswith(_PIPELINE_PREFIX) else None
+        )
+        dlg = AlgorithmEditorDialog(
+            state=self.state, parent=self, initial_algorithm_id=initial_id
+        )
+        dlg.exec()
+        self.refresh_algorithms()
         self.sync_from_unit()
 
     def _update_offline_mode_ui(self, *args) -> None:
@@ -526,6 +587,16 @@ class ActiveUnitInfoView(QWidget):
             self.combo_algorithm.clear()
             for plugin in SpikeDetectorRegistry.list_detectors():
                 self.combo_algorithm.addItem(plugin.display_name, plugin.name)
+            if self.state is not None and hasattr(
+                self.state, "list_detection_algorithms"
+            ):
+                algos = self.state.list_detection_algorithms()
+                if algos:
+                    self.combo_algorithm.insertSeparator(self.combo_algorithm.count())
+                    for algo in algos:
+                        self.combo_algorithm.addItem(
+                            f"Pipeline: {algo.name}", f"{_PIPELINE_PREFIX}{algo.id}"
+                        )
             idx = self.combo_algorithm.findData(current_algo)
             if idx >= 0:
                 self.combo_algorithm.setCurrentIndex(idx)
@@ -542,6 +613,23 @@ class ActiveUnitInfoView(QWidget):
             self.extra_params_layout.removeRow(0)
         self.extra_param_controls.clear()
 
+        if str(algorithm).startswith(_PIPELINE_PREFIX):
+            algo_id = str(algorithm)[len(_PIPELINE_PREFIX) :]
+            algo_obj = (
+                self.state.get_detection_algorithm(algo_id)
+                if self.state is not None
+                and hasattr(self.state, "get_detection_algorithm")
+                else None
+            )
+            if algo_obj is not None:
+                self.lbl_pipeline_summary.setText(f"Steps: {algo_obj.summary()}")
+                self.lbl_pipeline_summary.setVisible(True)
+            else:
+                self.lbl_pipeline_summary.setVisible(False)
+            self.extra_params_widget.setVisible(False)
+            return
+
+        self.lbl_pipeline_summary.setVisible(False)
         detector = SpikeDetectorRegistry.get(algorithm)
         for spec in detector.param_schema():
             if spec.name in _CORE_PARAM_NAMES:
@@ -1069,7 +1157,14 @@ class ActiveUnitInfoView(QWidget):
 
                 self.chk_auto_track.setChecked(bool(getattr(sg, "auto_track", False)))
 
-                algo = str(getattr(sg, "tracking_algorithm", "basic") or "basic")
+                algo_id = str(getattr(sg, "algorithm_id", "") or "").strip()
+                algo = (
+                    f"{_PIPELINE_PREFIX}{algo_id}"
+                    if algo_id
+                    and self.state is not None
+                    and self.state.get_detection_algorithm(algo_id) is not None
+                    else str(getattr(sg, "tracking_algorithm", "basic") or "basic")
+                )
                 algo_idx = self.combo_algorithm.findData(algo)
                 if algo_idx < 0:
                     self.refresh_algorithms()
@@ -1288,7 +1383,13 @@ class ActiveUnitInfoView(QWidget):
         if sg is None or unit_idx is None:
             return
 
-        algo_val = self.get_selected_algorithm()
+        algo_sel = self.get_selected_algorithm()
+        if algo_sel.startswith(_PIPELINE_PREFIX):
+            pipeline_id = algo_sel[len(_PIPELINE_PREFIX) :]
+            algo_val = str(getattr(sg, "tracking_algorithm", "basic") or "basic")
+        else:
+            pipeline_id = ""
+            algo_val = algo_sel
         win_val = float(self.spin_window_ms.value())
         thresh_val = float(self.spin_threshold_mv.value())
         skip_val = int(self.spin_max_skips.value())
@@ -1299,6 +1400,7 @@ class ActiveUnitInfoView(QWidget):
         self._updating_ui = True
         try:
             sg.tracking_algorithm = algo_val
+            sg.algorithm_id = pipeline_id
             sg.tracking_window_ms = win_val
             sg.tracking_threshold_mv = thresh_val
             sg.tracking_max_skips = skip_val
@@ -1321,6 +1423,7 @@ class ActiveUnitInfoView(QWidget):
 
             if getattr(sg, "event", None) is not None and hasattr(sg.event, "annotations"):
                 sg.event.annotations["tracking_algorithm"] = algo_val
+                sg.event.annotations["algorithm_id"] = pipeline_id
                 sg.event.annotations["tracking_window_ms"] = win_val
                 sg.event.annotations["tracking_threshold_mv"] = thresh_val
                 sg.event.annotations["tracking_max_skips"] = skip_val
@@ -1406,3 +1509,85 @@ class ActiveUnitInfoView(QWidget):
             return
         self.state.rebuild_unit_template(unit_idx)
         self.sync_from_unit()
+
+    def find_similar_to_active_unit(
+        self,
+        *,
+        channel_scope: str = "all",
+        match_waveform: bool = True,
+        match_latency: bool = False,
+        match_drift: bool = True,
+        synchronous: bool = False,
+    ) -> Optional[str]:
+        """Build a DetectionAlgorithm fingerprinted from the active unit and scan for similar units."""
+        if self.state is None:
+            return None
+        sg = self.get_target_unit()
+        unit_idx = self.get_target_unit_idx()
+        if sg is None or unit_idx is None:
+            return None
+
+        ch = (
+            getattr(sg, "tracking_channel", "")
+            or getattr(sg, "channel", "")
+            or (
+                getattr(self.state.analog_signal, "name", "")
+                if self.state.analog_signal is not None
+                else ""
+            )
+        )
+        erp = self.state.get_channel_erp(ch) if ch else self.state.get_erp()
+        if erp is None:
+            erp = self.state.get_erp()
+        if erp is None:
+            return None
+
+        samples: Dict[int, int] = {}
+        for s_idx, item in enumerate(getattr(sg, "idx_arr", None) or []):
+            if item is None:
+                continue
+            samp = item[0] if isinstance(item, (tuple, list)) else item
+            try:
+                samples[int(s_idx)] = int(samp)
+            except (TypeError, ValueError):
+                continue
+        if not samples:
+            return None
+
+        sr = (
+            float(self.state._candidate_sampling_rate())
+            if hasattr(self.state, "_candidate_sampling_rate")
+            else float(getattr(self.state, "sampling_rate", 10000.0) or 10000.0)
+        )
+        u_name = (
+            getattr(getattr(sg, "event", None), "name", None)
+            or f"unit_{unit_idx}"
+        )
+
+        from .dsp.pipeline import ProposalAssignment, build_algorithm_from_unit
+
+        algo = build_algorithm_from_unit(
+            u_name,
+            erp,
+            sr,
+            samples,
+            match_waveform=match_waveform,
+            match_latency=match_latency,
+            match_drift=match_drift,
+        )
+        saved = self.state.set_detection_algorithm(algo)
+        self.state.update_candidate_config(
+            proposal_assignments=[
+                ProposalAssignment(
+                    algorithm_id=saved.id,
+                    channel_scope=channel_scope,
+                )
+            ]
+        )
+        scope = "live" if getattr(self.state, "is_streaming", False) else "offline"
+        self.state.request_candidate_scan(synchronous=synchronous, scope=scope)
+        return saved.id
+
+    @Slot()
+    def _on_find_similar_clicked(self) -> None:
+        self.find_similar_to_active_unit(channel_scope="all", synchronous=False)

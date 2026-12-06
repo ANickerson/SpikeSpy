@@ -315,3 +315,50 @@ def test_app_bar_reset_resets_active_view(qtbot, synthetic_state):
     new_x = fixed_view.get_view_range()[0]
     assert new_x[1] > 0.05
 
+
+def test_zoom_directly_to_select_exits_rect_mode_across_all_views(qtbot, synthetic_state):
+    """Regression test: switching Zoom -> Select must exit PyQtGraph RectMode on all plots."""
+    from spikespy.SpikeSpy import MdiView
+    from spikespy.UnitFootprintPGView import UnitFootprintPGView
+
+    mdi = MdiView(state=synthetic_state)
+    qtbot.addWidget(mdi)
+    mdi.show()
+
+    views = [
+        MultiTracePGView(state=synthetic_state),
+        SingleTracePGView(state=synthetic_state),
+        MultiTraceFixedPGView(state=synthetic_state),
+        UnitPGView(state=synthetic_state),
+        UnitFootprintPGView(state=synthetic_state),
+    ]
+    for v in views:
+        qtbot.addWidget(v)
+        v.show()
+
+    # Enter Zoom mode
+    mdi.btn_mouse_zoom.click()
+    for v in views:
+        plots = v.get_nav_plots()
+        assert plots
+        for p in plots:
+            assert p.vb.state["mouseMode"] == pg.ViewBox.RectMode
+            assert p.vb.state["mouseEnabled"] == [True, True]
+
+    # Return directly from Zoom -> Select (without going through Pan)
+    mdi.btn_mouse_select.click()
+    for v in views:
+        assert v.get_nav_mode() == ""
+        for p in v.get_nav_plots():
+            assert p.vb.state["mouseMode"] == pg.ViewBox.PanMode
+            assert p.vb.state["mouseEnabled"] == [False, False]
+            assert p.vb.cursor().shape() == Qt.ArrowCursor
+
+    # Even if a single plot drifted back to RectMode, clicking Select again force-resyncs it
+    drifted_vb = views[0].get_nav_plots()[0].vb
+    drifted_vb.setMouseMode(pg.ViewBox.RectMode)
+    mdi.btn_mouse_select.click()
+    assert drifted_vb.state["mouseMode"] == pg.ViewBox.PanMode
+    assert drifted_vb.state["mouseEnabled"] == [False, False]
+
+

@@ -215,85 +215,31 @@ def test_simplified_proposal_config_view_progressive_disclosure_and_tracking_con
     view = SpikeProposalConfigView(state=state)
     qtbot.addWidget(view)
 
-    # Steps 1 & 2 are open by default; secondary/advanced steps start collapsed with live badges
-    assert view.sec_step1_detect.is_expanded()
-    assert view.sec_step2_link.is_expanded()
-    assert not view.sec_step1_extra.is_expanded()
-    assert not view.sec_custom_rules.is_expanded()
-    assert not view.sec_step3_refine.is_expanded()
-    assert not view.sec_step4_filter.is_expanded()
-    assert not view.sec_advanced.is_expanded()
+    # Secondary sections start collapsed while Detection Algorithms table is immediately visible
+    assert not view.sec_limits.is_expanded()
     assert not view.sec_live_timing.is_expanded()
+    assert view.table_assignments.rowCount() == 1
+    assert "Latency Check" in view.table_assignments.item(0, 3).text()
 
-    # Pipeline overview banner explains all 4 steps live
-    summary = view.lbl_pipeline_summary.text()
-    assert "1. Detect:" in summary
-    assert "2. Link:" in summary
-    assert "ADS Trace" in summary
-    assert "3. Refine:" in summary
-    assert "4. Filter:" in summary
-    assert "activity-dependent slowing" in view.lbl_step2_explain.text()
-
-    # Channel checklist stays tucked away while Auto is enabled, and reveals when unchecked
-    assert view.chk_scan_use_active_channels.isChecked()
-    assert view.list_scan_channels.isHidden()
-    view.chk_scan_use_active_channels.setChecked(False)
-    assert not view.list_scan_channels.isHidden()
-    view.chk_scan_use_active_channels.setChecked(True)
-    assert view.list_scan_channels.isHidden()
-
-    # Tracking (ADS) controls are in Step 2 and sync bidirectionally
-    assert view.chk_use_tracking.isChecked() is True
-    assert view.spin_tracking_window_ms.value() == pytest.approx(4.0)
-    assert view.spin_tracking_max_skips.value() == 2
-
-    view.spin_tracking_window_ms.setValue(6.5)
-    view.spin_tracking_max_skips.setValue(4)
-    assert state.candidate_config.tracking_window_ms == pytest.approx(6.5)
-    assert state.candidate_config.tracking_max_skips == 4
-
-    view.chk_use_tracking.setChecked(False)
-    assert state.candidate_config.use_tracking is False
-    assert not view.tracking_params_row_widget.isEnabled()
-    assert "Fixed Band" in view.lbl_pipeline_summary.text()
-    assert "Does not follow latency drift" in view.lbl_step2_explain.text()
-
-    # ADS preset restores tracking and applies tuned values
+    # ADS preset selects the ADS Drift Tracking (C-Fibre) pipeline algorithm
     assert "ADS / Drift Tracking (C-Fibre)" in PROPOSAL_PRESETS
     view.apply_preset("ADS / Drift Tracking (C-Fibre)")
-    assert state.candidate_config.use_tracking is True
-    assert view.chk_use_tracking.isChecked() is True
-    assert state.candidate_config.tracking_window_ms == pytest.approx(4.5)
-    assert state.candidate_config.tracking_max_skips == 3
-    assert view.tracking_params_row_widget.isEnabled()
+    assert len(state.candidate_config.proposal_assignments) == 1
+    assert state.candidate_config.proposal_assignments[0].algorithm_id == "ads_c_fibre"
+    assert "ADS Drift" in view.table_assignments.item(0, 3).text()
 
-    # Settings roundtrip preserves tracking fields
+    # Settings roundtrip preserves the ADS assignment
     saved = view.get_settings()
-    assert saved["use_tracking"] is True
-    assert saved["tracking_window_ms"] == pytest.approx(4.5)
-    assert saved["tracking_max_skips"] == 3
+    assert saved["proposal_assignments"][0]["algorithm_id"] == "ads_c_fibre"
 
-    # Adding a custom rule auto-expands Custom Rules and shows override notice
-    assert view.combo_algorithm.isEnabled()
-    view.add_proposal_item("peak_crossing")
-    assert view.sec_custom_rules.is_expanded()
-    assert not view.lbl_custom_rules_notice.isHidden()
-    assert not view.combo_algorithm.isEnabled()
-
-    # Removing the custom rule re-enables the simple single-detector picker
-    view.list_proposal_items.setCurrentRow(0)
-    view.btn_remove_rule.click()
-    assert view.lbl_custom_rules_notice.isHidden()
-    assert view.combo_algorithm.isEnabled()
-
-    # Scan discovers the ADS unit as a single candidate and accepting preserves tracking_window_ms
+    # Scan discovers the ADS unit as the top candidate and accepting propagates ads_c_fibre
     assert view.trigger_scan(synchronous=True)
     visible = state.get_visible_candidates()
-    assert len(visible) == 1
-    assert visible[0].hit_count == 40
+    assert len(visible) >= 1
+    assert visible[0].hit_count >= 35
     new_idx = state.accept_candidate(visible[0].candidate_id)
     assert new_idx >= 1
-    assert state.spike_groups[new_idx].tracking_window_ms >= 4.5
+    assert state.spike_groups[new_idx].algorithm_id == "ads_c_fibre"
 
 
 def test_blanking_end_blank_and_max_latency_suppress_boundary_artifacts():

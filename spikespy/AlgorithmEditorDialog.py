@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -37,6 +38,9 @@ from .dsp.pipeline import (
     AlgorithmStepConfig,
     DetectionAlgorithm,
     PipelineStepRegistry,
+    export_algorithms_to_file,
+    import_algorithms_from_file,
+    validate_algorithm_on_unit,
 )
 from .ViewerState import ViewerState
 
@@ -255,6 +259,18 @@ class AlgorithmEditorWidget(QWidget):
         btn_row.addWidget(self.btn_delete)
         left_layout.addLayout(btn_row)
 
+        io_row = QHBoxLayout()
+        io_row.setSpacing(4)
+        self.btn_import = QPushButton("Import JSON…", left)
+        self.btn_import.setToolTip("Load saved detection algorithm(s) from a .json file")
+        self.btn_import.clicked.connect(self._on_import_clicked)
+        self.btn_export = QPushButton("Export JSON…", left)
+        self.btn_export.setToolTip("Export configured detection algorithms to a .json file")
+        self.btn_export.clicked.connect(self._on_export_clicked)
+        io_row.addWidget(self.btn_import)
+        io_row.addWidget(self.btn_export)
+        left_layout.addLayout(io_row)
+
         # Right pane: Selected algorithm metadata + step pipeline cards
         right = QWidget(splitter)
         right_layout = QVBoxLayout(right)
@@ -312,8 +328,136 @@ class AlgorithmEditorWidget(QWidget):
         add_step_row.addWidget(self.btn_add_step)
         right_layout.addLayout(add_step_row)
 
+        # Validation strip: test current algorithm against an annotated unit
+        val_frame = QFrame(right)
+        val_frame.setFrameShape(QFrame.StyledPanel)
+        val_frame.setStyleSheet(
+            "QFrame { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 5px; }"
+        )
+        val_vbox = QVBoxLayout(val_frame)
+        val_vbox.setContentsMargins(6, 5, 6, 5)
+        val_vbox.setSpacing(4)
+
+        val_row = QHBoxLayout()
+        val_row.setSpacing(6)
+        lbl_val = QLabel("Validate on:", val_frame)
+        lbl_val.setStyleSheet("border: none; font-weight: 600;")
+        val_row.addWidget(lbl_val)
+
+        self.combo_val_unit = QComboBox(val_frame)
+        self.combo_val_unit.setToolTip("Select an annotated unit to validate this algorithm against")
+        val_row.addWidget(self.combo_val_unit, 1)
+
+        self.combo_val_mode = QComboBox(val_frame)
+        self.combo_val_mode.addItem("Tracking", "tracking")
+        self.combo_val_mode.addItem("Proposal", "proposal")
+        val_row.addWidget(self.combo_val_mode)
+
+        self.btn_run_validation = QPushButton("▶ Test", val_frame)
+        self.btn_run_validation.setToolTip(
+            "Run this algorithm on the selected unit and compute Recall, Precision, F1, and timing error"
+        )
+        self.btn_run_validation.clicked.connect(self.run_validation)
+        val_row.addWidget(self.btn_run_validation)
+        val_vbox.addLayout(val_row)
+
+        self.lbl_val_result = QLabel(
+            "Select an annotated unit and click ▶ Test to validate.", val_frame
+        )
+        self.lbl_val_result.setWordWrap(True)
+        self.lbl_val_result.setStyleSheet(
+            "border: none; color: #334155; font-size: 11px;"
+        )
+        val_vbox.addWidget(self.lbl_val_result)
+        right_layout.addWidget(val_frame)
+
         splitter.setSizes([230, 470])
+        self._refresh_validation_units()
         self.refresh_list(select_id=initial_algorithm_id)
+
+    def _refresh_validation_units(self) -> None:
+        with QSignalBlocker(self.combo_val_unit):
+            self.combo_val_unit.clear()
+            for idx, sg in enumerate(getattr(self.state, "spike_groups", None) or []):
+                n_spikes = sum(
+                    1 for x in (getattr(sg, "idx_arr", None) or []) if x is not None
+                )
+                if n_spikes <= 0:
+                    continue
+                name = getattr(getattr(sg, "event", None), "name", None) or f"unit_{idx}"
+                ch = getattr(sg, "channel", "") or getattr(sg, "tracking_channel", "") or "CH0"
+                self.combo_val_unit.addItem(f"{name} ({ch}, {n_spikes} spikes)", idx)
+        has_units = self.combo_val_unit.count() > 0
+        self.btn_run_validation.setEnabled(has_units)
+
+    def run_validation(self) -> Optional[Dict[str, Any]]:
+        if not self._current_algo_id or self.combo_val_unit.count() == 0:
+            return None
+        algo = self.state.get_detection_algorithm(self._current_algo_id)
+        if algo is None:
+            return None
+        unit_idx = self.combo_val_unit.currentData()
+        if unit_idx is None or not (0 <= int(unit_idx) < len(self.state.spike_groups)):
+            return None
+        sg = self.state.spike_groups[int(unit_idx)]
+        ch = (
+            getattr(sg, "tracking_channel", "")
+            or getattr(sg, "channel", "")
+            or (
+                getattr(self.state.analog_signal, "name", "")
+                if self.state.analog_signal is not None
+                else ""
+            )
+        )
+        erp = self.state.get_channel_erp(ch) if ch else self.state.get_erp()
+        if erp is None:
+            erp = self.state.get_erp()
+        if erp is None:
+            self.lbl_val_result.setText("No ERP data available for validation.")
+            return None
+
+        gt: Dict[int, int] = {}
+        for s_idx, item in enumerate(getattr(sg, "idx_arr", None) or []):
+            if item is None:
+                continue
+            samp = item[0] if isinstance(item, (tuple, list)) else item
+            try:
+                gt[int(s_idx)] = int(samp)
+            except (TypeError, ValueError):
+                continue
+
+        sr = (
+            float(self.state._candidate_sampling_rate())
+            if hasattr(self.state, "_candidate_sampling_rate")
+            else float(getattr(self.state, "sampling_rate", 10000.0) or 10000.0)
+        )
+        units = (
+            getattr(self.state.analog_signal, "units", None)
+            if self.state.analog_signal is not None
+            else None
+        )
+        mode = str(self.combo_val_mode.currentData() or "tracking")
+        res = validate_algorithm_on_unit(
+            algo,
+            erp,
+            sr,
+            gt,
+            mode=mode,
+            waveform_units=units,
+        )
+        rec_pct = int(round(res["recall"] * 100.0))
+        prec_pct = int(round(res["precision"] * 100.0))
+        extra = (
+            f" · {res['n_proposals']} proposal(s)"
+            if mode == "proposal"
+            else ""
+        )
+        self.lbl_val_result.setText(
+            f"Recall {rec_pct}% ({res['true_positives']}/{res['n_gt']}) · "
+            f"Precision {prec_pct}% · F1 {res['f1']:.2f} · "
+            f"Median Δt {res['median_error_ms']:.2f} ms{extra}"
+        )
+        return res
 
     def refresh_list(self, select_id: Optional[str] = None) -> None:
         target_id = select_id or self._current_algo_id
@@ -434,6 +578,47 @@ class AlgorithmEditorWidget(QWidget):
         if self.state.delete_detection_algorithm(self._current_algo_id):
             self._current_algo_id = None
             self.refresh_list()
+
+    def export_to_path(self, path: str, *, only_current: bool = False) -> int:
+        if only_current and self._current_algo_id:
+            algo = self.state.get_detection_algorithm(self._current_algo_id)
+            algos = [algo] if algo is not None else []
+        else:
+            algos = self.state.list_detection_algorithms()
+        if not algos:
+            return 0
+        export_algorithms_to_file(algos, path)
+        return len(algos)
+
+    def import_from_path(self, path: str) -> List[DetectionAlgorithm]:
+        imported = import_algorithms_from_file(path)
+        last_id = None
+        for algo in imported:
+            saved = self.state.set_detection_algorithm(algo)
+            last_id = saved.id
+        if last_id is not None:
+            self.refresh_list(select_id=last_id)
+        return imported
+
+    def _on_export_clicked(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Detection Algorithms",
+            "spikespy_algorithms.json",
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if path:
+            self.export_to_path(path)
+
+    def _on_import_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Detection Algorithms",
+            "",
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if path:
+            self.import_from_path(path)
 
     def _on_add_step_clicked(self) -> None:
         if not self._current_algo_id:

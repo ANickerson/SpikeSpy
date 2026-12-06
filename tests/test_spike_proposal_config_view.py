@@ -46,19 +46,10 @@ def test_config_view_initialization_and_bidirectional_sync(qtbot):
     view = SpikeProposalConfigView(state=state)
     qtbot.addWidget(view)
 
-    # Initial defaults match CandidateScanConfig
+    # Initial defaults match CandidateScanConfig and seed 1 active assignment
     cfg = state.candidate_config
-    assert view.combo_algorithm.currentData() == cfg.algorithm
-    assert view.chk_template_refine.isChecked() is cfg.template_refine
-    assert view.spin_template_corr.value() == pytest.approx(cfg.template_corr_threshold)
-    assert view.spin_max_template_sweeps.value() == cfg.max_template_refine_sweeps
-    assert view.spin_blank_ms.value() == pytest.approx(cfg.blank_ms)
-    assert view.spin_min_peak_snr.value() == pytest.approx(cfg.min_peak_snr)
-    assert view.spin_min_peak_distance_ms.value() == pytest.approx(cfg.min_peak_distance_ms)
-    assert view.spin_tolerance_ms.value() == pytest.approx(cfg.tolerance_ms)
+    assert view.table_assignments.rowCount() == 1
     assert view.spin_merge_tolerance_ms.value() == pytest.approx(cfg.merge_tolerance_ms)
-    assert view.spin_min_hits.value() == cfg.min_hits
-    assert view.spin_max_jitter_ms.value() == pytest.approx(cfg.max_jitter_ms)
     assert view.spin_max_candidates.value() == cfg.max_candidates
     assert view.spin_max_per_channel.value() == cfg.max_per_channel
     assert view.spin_overlap_suppress.value() == pytest.approx(cfg.accepted_overlap_suppress)
@@ -71,32 +62,17 @@ def test_config_view_initialization_and_bidirectional_sync(qtbot):
 
     # UI -> State updates across sections
     with qtbot.waitSignal(state.onCandidateConfigChanged):
-        view.spin_min_hits.setValue(5)
-    assert state.candidate_config.min_hits == 5
+        view.spin_max_candidates.setValue(10)
+    assert state.candidate_config.max_candidates == 10
 
-    view.spin_blank_ms.setValue(2.5)
-    view.spin_tolerance_ms.setValue(1.8)
     view.spin_merge_tolerance_ms.setValue(1.4)
-    view.spin_max_jitter_ms.setValue(3.2)
-    view.spin_max_candidates.setValue(10)
     view.spin_max_per_channel.setValue(4)
     view.spin_overlap_suppress.setValue(0.75)
     view.spin_reactivation_margin.setValue(0.25)
-    assert state.candidate_config.blank_ms == pytest.approx(2.5)
-    assert state.candidate_config.tolerance_ms == pytest.approx(1.8)
     assert state.candidate_config.merge_tolerance_ms == pytest.approx(1.4)
-    assert state.candidate_config.max_jitter_ms == pytest.approx(3.2)
-    assert state.candidate_config.max_candidates == 10
     assert state.candidate_config.max_per_channel == 4
     assert state.candidate_config.accepted_overlap_suppress == pytest.approx(0.75)
     assert state.candidate_config.reactivation_score_margin == pytest.approx(0.25)
-
-    view.chk_template_refine.setChecked(False)
-    view.spin_template_corr.setValue(0.65)
-    view.spin_max_template_sweeps.setValue(500)
-    assert state.candidate_config.template_refine is False
-    assert state.candidate_config.template_corr_threshold == pytest.approx(0.65)
-    assert state.candidate_config.max_template_refine_sweeps == 500
 
     view.spin_live_window_sweeps.setValue(60)
     view.spin_recency_sweeps.setValue(15)
@@ -109,57 +85,15 @@ def test_config_view_initialization_and_bidirectional_sync(qtbot):
     assert state.candidate_config.review_quiet_ms == 1500
     assert state.candidate_config.max_scan_sweeps == 5000
 
-    # Dynamic detector parameters & bidirectional SNR / distance sync
-    assert "z_thresh" in view.extra_param_controls
-    assert "polarity" in view.extra_param_controls
-    assert "use_mad" in view.extra_param_controls
-    assert "min_distance_ms" in view.extra_param_controls
-
-    view.spin_min_peak_snr.setValue(4.25)
-    assert view.extra_param_controls["z_thresh"].value() == pytest.approx(4.25)
-    assert state.candidate_config.detector_params["z_thresh"] == pytest.approx(4.25)
-
-    view.extra_param_controls["z_thresh"].setValue(5.5)
-    assert view.spin_min_peak_snr.value() == pytest.approx(5.5)
-    assert state.candidate_config.min_peak_snr == pytest.approx(5.5)
-
-    view.extra_param_controls["min_distance_ms"].setValue(1.7)
-    assert view.spin_min_peak_distance_ms.value() == pytest.approx(1.7)
-    assert state.candidate_config.min_peak_distance_ms == pytest.approx(1.7)
-
-    pol_combo = view.extra_param_controls["polarity"]
-    pol_combo.setCurrentIndex(pol_combo.findData("positive"))
-    assert state.candidate_config.detector_params["polarity"] == "positive"
-
-    # Switch algorithm to wavelet -> dynamic controls rebuild
-    idx_wav = view.combo_algorithm.findData("wavelet")
-    assert idx_wav >= 0
-    view.combo_algorithm.setCurrentIndex(idx_wav)
-    assert state.candidate_config.algorithm == "wavelet"
-    assert "wavelet" in view.extra_param_controls
-    assert "level" in view.extra_param_controls
-    assert "threshold_sigma" in view.extra_param_controls
-    assert "Denoises" in view.lbl_algo_description.text()
-
-    # Ensemble checkboxes
-    view.ensemble_checks["zscore"].setChecked(True)
-    view.ensemble_checks["wavelet"].setChecked(True)
-    assert set(state.candidate_config.enabled_algorithms) == {"zscore", "wavelet"}
-
     # State -> UI sync when update_candidate_config is called externally
     state.update_candidate_config(
-        algorithm="zscore",
-        enabled_algorithms=[],
-        min_hits=7,
-        min_peak_snr=3.75,
-        template_refine=True,
+        max_candidates=6,
+        min_rule_agreement=2,
+        harmonize_across_channels=True,
     )
-    assert view.combo_algorithm.currentData() == "zscore"
-    assert view.spin_min_hits.value() == 7
-    assert view.spin_min_peak_snr.value() == pytest.approx(3.75)
-    assert view.chk_template_refine.isChecked() is True
-    assert not view.ensemble_checks["zscore"].isChecked()
-    assert not view.ensemble_checks["wavelet"].isChecked()
+    assert view.spin_max_candidates.value() == 6
+    assert view.spin_min_rule_agreement.value() == 2
+    assert view.chk_harmonize_across_channels.isChecked() is True
 
 
 def test_presets_and_settings_roundtrip(qtbot):
@@ -170,28 +104,25 @@ def test_presets_and_settings_roundtrip(qtbot):
     for preset_name in PROPOSAL_PRESETS:
         view.combo_preset.setCurrentText(preset_name)
         expected = PROPOSAL_PRESETS[preset_name]
-        assert state.candidate_config.algorithm == expected["algorithm"]
-        assert list(state.candidate_config.enabled_algorithms) == list(
-            expected.get("enabled_algorithms", [])
+        assert len(state.candidate_config.proposal_assignments) == len(
+            expected.get("proposal_assignments", [])
         )
 
-    view.apply_preset("Multi-Detector Ensemble (Z-Score + Wavelet)")
-    assert state.candidate_config.enabled_algorithms == ["zscore", "wavelet"]
-    assert view.ensemble_checks["zscore"].isChecked()
-    assert view.ensemble_checks["wavelet"].isChecked()
+    view.apply_preset("Multi-Algorithm Ensemble (Z-Score + Wavelet)")
+    assert len(state.candidate_config.proposal_assignments) == 2
+    assert view.table_assignments.rowCount() == 2
 
     saved = view.get_settings()
-    assert saved["preset"] == "Multi-Detector Ensemble (Z-Score + Wavelet)"
-    assert saved["enabled_algorithms"] == ["zscore", "wavelet"]
+    assert saved["preset"] == "Multi-Algorithm Ensemble (Z-Score + Wavelet)"
+    assert len(saved["proposal_assignments"]) == 2
 
     state2 = _make_state_with_peaks([120] * 10)
     view2 = SpikeProposalConfigView(state=state2)
     qtbot.addWidget(view2)
     view2.set_settings(saved)
-    assert state2.candidate_config.enabled_algorithms == ["zscore", "wavelet"]
-    assert view2.combo_preset.currentText() == "Multi-Detector Ensemble (Z-Score + Wavelet)"
-    assert view2.ensemble_checks["zscore"].isChecked()
-    assert view2.ensemble_checks["wavelet"].isChecked()
+    assert len(state2.candidate_config.proposal_assignments) == 2
+    assert view2.combo_preset.currentText() == "Multi-Algorithm Ensemble (Z-Score + Wavelet)"
+    assert view2.table_assignments.rowCount() == 2
 
 
 def test_scan_preview_accept_discard_and_clear_from_view(qtbot):
@@ -385,50 +316,45 @@ def test_specify_scan_channels_controls_which_channels_are_scanned(qtbot):
             "CH2": [280] * 20,
         }
     )
+    state.add_channel_group("BackTwo", ["CH1", "CH2"])
     view = SpikeProposalConfigView(state=state)
     qtbot.addWidget(view)
 
-    # Defaults to Auto (active channel CH0 only)
-    assert view.chk_scan_use_active_channels.isChecked()
-    assert state.candidate_config.scan_channels == []
-    assert view.list_scan_channels.count() == 3
+    # Defaults to Active Channels (CH0 only)
+    assert view.table_assignments.rowCount() == 1
+    assert state.candidate_config.proposal_assignments[0].channel_scope == "active"
     assert view.trigger_scan(synchronous=True)
     assert {c.channel for c in state.get_visible_candidates()} == {"CH0"}
 
-    # Select only CH1 and CH2 via the channel checklist
+    # Select channel group BackTwo (CH1, CH2) via scope combo
     state.clear_candidates()
-    view.btn_scan_channels_none.click()
-    assert not view.chk_scan_use_active_channels.isChecked()
-    for row in range(view.list_scan_channels.count()):
-        item = view.list_scan_channels.item(row)
-        if item.text() in ("CH1", "CH2"):
-            item.setCheckState(Qt.Checked)
-
-    assert state.candidate_config.scan_channels == ["CH1", "CH2"]
-    assert "2 of 3" in view.lbl_scan_channels_summary.text()
+    scope_combo = view.table_assignments.cellWidget(0, 2)
+    grp_idx = next(
+        i for i in range(scope_combo.count()) if "BackTwo" in scope_combo.itemText(i)
+    )
+    scope_combo.setCurrentIndex(grp_idx)
+    assert state.candidate_config.proposal_assignments[0].channel_scope == "group:BackTwo"
     assert view.trigger_scan(synchronous=True)
     assert {c.channel for c in state.get_visible_candidates()} == {"CH1", "CH2"}
 
-    # Settings roundtrip preserves scan_channels
+    # Settings roundtrip preserves scoped proposal_assignments
     saved = view.get_settings()
-    assert saved["scan_channels"] == ["CH1", "CH2"]
+    assert saved["proposal_assignments"][0]["channel_scope"] == "group:BackTwo"
     state2 = _make_multichannel_state({"CH0": [120] * 10, "CH1": [200] * 10, "CH2": [280] * 10})
+    state2.add_channel_group("BackTwo", ["CH1", "CH2"])
     view2 = SpikeProposalConfigView(state=state2)
     qtbot.addWidget(view2)
     view2.set_settings(saved)
-    assert state2.candidate_config.scan_channels == ["CH1", "CH2"]
-    assert not view2.chk_scan_use_active_channels.isChecked()
+    assert state2.candidate_config.proposal_assignments[0].channel_scope == "group:BackTwo"
 
-    # Clicking "All" scans all available channels
+    # Switching scope to All Channels scans all available channels
     state.clear_candidates()
-    view.btn_scan_channels_all.click()
-    assert state.candidate_config.scan_channels == ["CH0", "CH1", "CH2"]
+    all_idx = next(
+        i for i in range(scope_combo.count()) if scope_combo.itemText(i) == "All Channels"
+    )
+    scope_combo.setCurrentIndex(all_idx)
     assert view.trigger_scan(synchronous=True)
     assert {c.channel for c in state.get_visible_candidates()} == {"CH0", "CH1", "CH2"}
-
-    # Re-enabling Auto resets scan_channels to []
-    view.chk_scan_use_active_channels.setChecked(True)
-    assert state.candidate_config.scan_channels == []
 
 
 def test_clicking_candidate_displays_as_current_unit_across_ui_and_quick_discard(qtbot):
@@ -457,8 +383,12 @@ def test_clicking_candidate_displays_as_current_unit_across_ui_and_quick_discard
     for w in (proposal_view, info_view, unit_view, footprint_view, single_view, fixed_view):
         qtbot.addWidget(w)
 
-    # Scan all channels
-    proposal_view.btn_scan_channels_all.click()
+    # Scan all channels via assignment scope dropdown
+    scope_combo = proposal_view.table_assignments.cellWidget(0, 2)
+    all_idx = next(
+        i for i in range(scope_combo.count()) if scope_combo.itemText(i) == "All Channels"
+    )
+    scope_combo.setCurrentIndex(all_idx)
     assert proposal_view.trigger_scan(synchronous=True)
     assert proposal_view.list_candidates.count() == 2
 

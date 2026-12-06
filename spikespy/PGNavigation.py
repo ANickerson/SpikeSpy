@@ -131,6 +131,20 @@ class PGNavigationMixin:
                 if isinstance(item, tuple) and len(item) > 0:
                     _add(item[0])
 
+        grid_plots = getattr(self, "grid_plots", None)
+        if isinstance(grid_plots, list):
+            for item in grid_plots:
+                if isinstance(item, tuple) and len(item) > 0:
+                    _add(item[0])
+                elif isinstance(item, pg.PlotItem):
+                    _add(item)
+
+        glw = getattr(self, "glw", None)
+        if glw is not None and hasattr(glw, "ci") and hasattr(glw.ci, "items"):
+            for item in list(glw.ci.items.keys()):
+                if isinstance(item, pg.PlotItem):
+                    _add(item)
+
         return plots
 
     def get_primary_nav_plot(self) -> Optional[pg.PlotItem]:
@@ -149,16 +163,22 @@ class PGNavigationMixin:
             if hasattr(p, "vb") and p.vb is not None:
                 vb = p.vb
                 if mode == "pan":
-                    vb.setMouseEnabled(x=True, y=True)
                     vb.setMouseMode(pg.ViewBox.PanMode)
+                    vb.setMouseEnabled(x=True, y=True)
+                    if hasattr(vb, "rbScaleBox") and vb.rbScaleBox is not None:
+                        vb.rbScaleBox.hide()
                     vb.setCursor(Qt.OpenHandCursor)
                 elif mode == "zoom":
-                    vb.setMouseEnabled(x=True, y=True)
                     vb.setMouseMode(pg.ViewBox.RectMode)
+                    vb.setMouseEnabled(x=True, y=True)
                     vb.setCursor(Qt.CrossCursor)
                 else:
-                    # Normal/Select mode: disable left-drag pan so clicking does not accidentally move axes
+                    # Normal/Select mode: reset out of RectMode (PyQtGraph's RectMode
+                    # ignores mouseEnabled=False!) and disable pan drag.
+                    vb.setMouseMode(pg.ViewBox.PanMode)
                     vb.setMouseEnabled(x=False, y=False)
+                    if hasattr(vb, "rbScaleBox") and vb.rbScaleBox is not None:
+                        vb.rbScaleBox.hide()
                     vb.setCursor(Qt.ArrowCursor)
 
     def _apply_nav_mode(self, mode: str):

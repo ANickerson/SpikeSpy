@@ -1197,6 +1197,7 @@ def save_state_to_nix(
     data: neo.Segment = None,
     metadata=None,
     candidates=None,
+    algorithm_library=None,
 ):
     """Saves a file containing the spike groups and multi-channel signals to NIX/NWB format.
     Ensures MultiAnalogSignal is converted appropriately and saves channel/neighbor_channels in annotations.
@@ -1275,7 +1276,30 @@ def save_state_to_nix(
             evt.annotations["tracking_max_skips"] = sg.tracking_max_skips
         if hasattr(sg, "tracking_channel"):
             evt.annotations["tracking_channel"] = sg.tracking_channel
+        if hasattr(sg, "tracking_algorithm"):
+            evt.annotations["tracking_algorithm"] = str(sg.tracking_algorithm or "basic")
+        if hasattr(sg, "algorithm_id") and sg.algorithm_id:
+            evt.annotations["algorithm_id"] = str(sg.algorithm_id)
         data2.events.append(evt)
+
+    # Embed any custom or unit-referenced DetectionAlgorithms so the .h5 file is self-contained
+    if isinstance(algorithm_library, dict) and algorithm_library:
+        used_ids = {
+            str(getattr(sg, "algorithm_id", "") or "")
+            for sg in (spike_groups or [])
+            if getattr(sg, "algorithm_id", "")
+        }
+        to_embed = {
+            k: v
+            for k, v in algorithm_library.items()
+            if (not getattr(v, "builtin", False)) or (k in used_ids)
+        }
+        if to_embed:
+            from .dsp.pipeline import serialize_algorithm_library
+
+            data2.annotations["detection_algorithms_json"] = serialize_algorithm_library(
+                to_embed
+            )
 
     blk.segments.append(data2)
     data2.block = blk

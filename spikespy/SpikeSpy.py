@@ -2541,7 +2541,7 @@ class MdiView(QMainWindow):
     def set_mouse_mode(self, mode: str):
         """Set the global mouse interaction mode ('', 'pan', 'zoom') across all views."""
         if self.state is not None and hasattr(self.state, "set_nav_mode"):
-            self.state.set_nav_mode(mode)
+            self.state.set_nav_mode(mode, force=True)
             self._sync_mouse_mode_toolbar(self.state.get_nav_mode())
         else:
             self._sync_mouse_mode_toolbar(mode)
@@ -3486,6 +3486,7 @@ class MdiView(QMainWindow):
 
         spike_groups_snap = list(self.state.spike_groups or [])
         candidates_snap = self.state.export_candidate_store()
+        algo_lib_snap = dict(getattr(self.state, "algorithm_library", None) or {})
 
         app = QApplication.instance()
         is_offscreen = app is not None and app.platformName() == "offscreen"
@@ -3495,6 +3496,7 @@ class MdiView(QMainWindow):
                 spike_groups_snap,
                 s,
                 candidates=candidates_snap,
+                algorithm_library=algo_lib_snap,
             )
             if hasattr(self.state, "mark_session_saved"):
                 self.state.mark_session_saved()
@@ -3514,6 +3516,7 @@ class MdiView(QMainWindow):
                     spike_groups_snap,
                     s,
                     candidates=candidates_snap,
+                    algorithm_library=algo_lib_snap,
                 )
             except Exception as exc:
                 self._saveCompleted.emit(fname, False, str(exc))

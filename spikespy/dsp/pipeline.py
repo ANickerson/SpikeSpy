@@ -1388,3 +1388,356 @@ def algorithm_tracking_settings(
             if k in param_overrides and param_overrides[k] is not None:
                 out[k] = param_overrides[k]
     return out
+
+
+# ---------------------------------------------------------------------------
+# Serialization & JSON file export / import
+# ---------------------------------------------------------------------------
+
+
+def serialize_algorithm_library(
+    library: Mapping[str, DetectionAlgorithm],
+) -> str:
+    """Serialize a mapping of ``{id: DetectionAlgorithm}`` to a JSON string."""
+    import json
+
+    payload = {
+        "version": 1,
+        "algorithms": [
+            DetectionAlgorithm.from_dict(algo).to_dict()
+            for algo in (library or {}).values()
+        ],
+    }
+    return json.dumps(payload, indent=2)
+
+
+def deserialize_algorithm_library(raw_json: Any) -> Dict[str, DetectionAlgorithm]:
+    """Parse a JSON string (or dict/list) into ``{id: DetectionAlgorithm}``."""
+    import json
+
+    if not raw_json:
+        return {}
+    data = raw_json
+    if isinstance(raw_json, (bytes, bytearray)):
+        raw_json = raw_json.decode("utf-8", errors="ignore")
+    if isinstance(raw_json, str):
+        text = raw_json.strip()
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except Exception:
+            return {}
+
+    items: List[Any] = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, Mapping):
+        if isinstance(data.get("algorithms"), list):
+            items = list(data["algorithms"])
+        elif isinstance(data.get("algorithm_library"), Mapping):
+            items = list(data["algorithm_library"].values())
+        elif "steps" in data and ("id" in data or "name" in data):
+            items = [data]
+        else:
+            # Plain {id: algo_dict} mapping
+            items = [v for v in data.values() if isinstance(v, Mapping)]
+
+    out: Dict[str, DetectionAlgorithm] = {}
+    for entry in items:
+        try:
+            algo = DetectionAlgorithm.from_dict(entry)
+            if algo.id:
+                out[algo.id] = algo
+        except Exception:
+            continue
+    return out
+
+
+def export_algorithms_to_file(
+    algorithms: Sequence[DetectionAlgorithm], path: Any
+) -> None:
+    """Write one or more :class:`DetectionAlgorithm` definitions to a JSON file."""
+    from pathlib import Path
+
+    lib = {algo.id: DetectionAlgorithm.from_dict(algo) for algo in algorithms}
+    Path(path).write_text(serialize_algorithm_library(lib), encoding="utf-8")
+
+
+def import_algorithms_from_file(path: Any) -> List[DetectionAlgorithm]:
+    """Load one or more :class:`DetectionAlgorithm` definitions from a JSON file."""
+    from pathlib import Path
+
+    raw = Path(path).read_text(encoding="utf-8")
+    return list(deserialize_algorithm_library(raw).values())
+
+
+# ---------------------------------------------------------------------------
+# Unit Fingerprinting ("Find Similar Unit") & Algorithm Validation
+# ---------------------------------------------------------------------------
+
+
+def build_algorithm_from_unit(
+    unit_name: str,
+    erp_2d: Any,
+    fs_hz: float,
+    samples_by_sweep: Mapping[int, int],
+    *,
+    match_waveform: bool = True,
+    match_latency: bool = False,
+    match_drift: bool = True,
+) -> DetectionAlgorithm:
+    """Synthesize a tailored :class:`DetectionAlgorithm` from an annotated unit's statistics."""
+    arr = np.asarray(getattr(erp_2d, "magnitude", erp_2d), dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    n_sweeps, n_samples = arr.shape if arr.ndim == 2 else (0, 0)
+    sr = max(1.0, float(fs_hz or 10000.0))
+
+    snrs: List[float] = []
+    signs: List[float] = []
+    latencies_ms: List[float] = []
+    ordered_stims = sorted(int(s) for s in (samples_by_sweep or {}).keys())
+
+    for s in ordered_stims:
+        idx = int(samples_by_sweep[s])
+        if 0 <= s < n_sweeps and 0 <= idx < n_samples:
+            row = arr[s]
+            med = float(np.median(row))
+            sigma = _estimate_noise_sigma(row, use_mad=True)
+            val = float(row[idx] - med)
+            snrs.append(abs(val) / sigma)
+            signs.append(1.0 if val >= 0 else -1.0)
+            latencies_ms.append((idx / sr) * 1000.0)
+
+    median_snr = float(np.median(snrs)) if snrs else 4.0
+    z_thresh = float(np.clip(round(median_snr * 0.72, 2), 2.0, 12.0))
+
+    pos_frac = float(np.mean([1.0 if sg > 0 else 0.0 for sg in signs])) if signs else 0.5
+    if pos_frac >= 0.85:
+        polarity = "positive"
+    elif pos_frac <= 0.15:
+        polarity = "negative"
+    else:
+        polarity = "both"
+
+    # Estimate sweep-to-sweep latency jump & jitter
+    if len(latencies_ms) >= 2:
+        diffs = np.abs(np.diff(np.asarray(latencies_ms, dtype=np.float64)))
+        p90_jump = float(np.percentile(diffs, 90))
+        win_ms = float(np.clip(round(max(2.0, p90_jump * 2.2), 2), 1.5, 15.0))
+        jitter_ms = float(np.clip(round(max(1.0, float(np.std(diffs)) * 2.5), 2), 0.5, 10.0))
+        total_span = float(max(latencies_ms) - min(latencies_ms))
+        adaptive = bool(total_span > 2.5)
+    else:
+        win_ms = 4.0
+        jitter_ms = 2.0
+        adaptive = True
+
+    steps: List[AlgorithmStepConfig] = [
+        AlgorithmStepConfig(
+            "zscore_detect",
+            params={
+                "z_thresh": z_thresh,
+                "polarity": polarity,
+                "use_mad": True,
+                "min_distance_ms": 0.5,
+                "blank_ms": 10.0,
+            },
+        )
+    ]
+
+    if match_latency and latencies_ms:
+        lo_ms = max(0.0, round(min(latencies_ms) - win_ms, 1))
+        hi_ms = round(max(latencies_ms) + win_ms, 1)
+        steps.append(
+            AlgorithmStepConfig(
+                "latency_window",
+                params={"min_latency_ms": lo_ms, "max_latency_ms": hi_ms},
+            )
+        )
+
+    if match_waveform:
+        steps.append(
+            AlgorithmStepConfig(
+                "template_match",
+                params={
+                    "template_source": "auto",
+                    "corr_threshold": 0.35,
+                    "template_width_ms": 2.0,
+                },
+            )
+        )
+
+    if match_drift:
+        steps.append(
+            AlgorithmStepConfig(
+                "latency_continuity",
+                params={
+                    "window_ms": win_ms,
+                    "max_skips": 2,
+                    "adaptive_drift": adaptive,
+                    "min_hits": max(3, min(5, len(latencies_ms) // 3 or 3)),
+                    "max_jitter_ms": jitter_ms,
+                },
+            )
+        )
+
+    clean_name = str(unit_name or "unit").strip()
+    return DetectionAlgorithm(
+        id=f"similar_{clean_name.lower().replace(' ', '_')}_{uuid.uuid4().hex[:6]}",
+        name=f"Similar to {clean_name}",
+        description=(
+            f"Auto-configured from {clean_name} "
+            f"(median SNR {median_snr:.1f}, {polarity}, win ±{win_ms:.1f} ms)."
+        ),
+        steps=steps,
+        builtin=False,
+    )
+
+
+def validate_algorithm_on_unit(
+    algorithm: DetectionAlgorithm,
+    erp_2d: Any,
+    fs_hz: float,
+    ground_truth: Mapping[int, int],
+    *,
+    mode: str = "tracking",
+    tolerance_ms: float = 1.0,
+    template_waveform: Optional[np.ndarray] = None,
+    waveform_units: Any = None,
+) -> Dict[str, Any]:
+    """Validate a :class:`DetectionAlgorithm` against an annotated unit's ground truth.
+
+    ``mode`` is ``"tracking"`` (seeded from the unit's first spike) or
+    ``"proposal"`` (unseeded candidate search).
+    """
+    arr = np.asarray(getattr(erp_2d, "magnitude", erp_2d), dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    sr = max(1.0, float(fs_hz or 10000.0))
+    tol_samples = max(1, int(round(float(tolerance_ms) * sr / 1000.0)))
+
+    gt: Dict[int, int] = {
+        int(k): int(v) for k, v in (ground_truth or {}).items() if v is not None
+    }
+    if not gt or arr.ndim != 2 or arr.shape[0] == 0:
+        return {
+            "mode": mode,
+            "n_gt": len(gt),
+            "n_detected": 0,
+            "true_positives": 0,
+            "false_positives": 0,
+            "false_negatives": len(gt),
+            "recall": 0.0,
+            "precision": 0.0,
+            "f1": 0.0,
+            "median_error_ms": 0.0,
+            "n_proposals": 0,
+        }
+
+    detected: Dict[int, int] = {}
+    n_proposals = 0
+
+    if str(mode).lower() == "proposal":
+        from ..candidate_detection import CandidateScanConfig, detect_candidates
+
+        cfg = CandidateScanConfig(
+            proposal_assignments=[
+                ProposalAssignment(algorithm_id=algorithm.id, channel_scope="all")
+            ],
+            show_existing_overlaps=True,
+        )
+        props = detect_candidates(
+            {"CH": arr},
+            sr,
+            0,
+            arr.shape[0] - 1,
+            config=cfg,
+            waveform_units=waveform_units,
+            algorithm_library={algorithm.id: algorithm},
+        )
+        n_proposals = len(props)
+        # Pick the proposal with the highest true-positive count against gt
+        best_tp = -1
+        for p in props:
+            tp_p = sum(
+                1
+                for s, idx in p.samples_by_sweep.items()
+                if s in gt and abs(int(idx) - gt[s]) <= tol_samples
+            )
+            if tp_p > best_tp:
+                best_tp = tp_p
+                detected = dict(p.samples_by_sweep)
+    else:
+        from ..unit_tracking import AdaptiveTrackerState
+
+        settings = algorithm_tracking_settings(algorithm)
+        max_skip = max(0, int(settings.get("max_skip", 2)))
+        adaptive = bool(settings.get("adaptive_window", True))
+        base_win_ms = float(settings.get("window_ms", 4.0) or 4.0)
+        base_half_win = max(1, int(round((base_win_ms / 1000.0) * sr / 2.0)))
+
+        first_stim = min(gt.keys())
+        prev_sample = gt[first_stim]
+        detected[first_stim] = prev_sample
+        adapt_state = AdaptiveTrackerState(base_half_win, enabled=adaptive)
+        misses = 0
+        for stim in range(first_stim + 1, arr.shape[0]):
+            expected, radius = adapt_state.predict(prev_sample, misses, arr.shape[1])
+            overrides = None
+            if adaptive and radius != base_half_win:
+                overrides = {"window_ms": (2.0 * float(radius) / sr) * 1000.0}
+            hit = detect_sweep_with_algorithm(
+                algorithm,
+                arr[stim],
+                sr,
+                expected_idx=expected,
+                template_waveform=template_waveform,
+                param_overrides=overrides,
+                waveform_units=waveform_units,
+            )
+            if hit is not None:
+                detected[stim] = int(hit)
+                adapt_state.update(prev_sample, int(hit), sweeps_elapsed=misses + 1)
+                prev_sample = int(hit)
+                misses = 0
+            else:
+                adapt_state.on_miss()
+                misses += 1
+                if misses > max_skip:
+                    break
+
+    tp = 0
+    fp = 0
+    errors_ms: List[float] = []
+    for stim, pred_idx in detected.items():
+        if stim in gt and abs(int(pred_idx) - gt[stim]) <= tol_samples:
+            tp += 1
+            errors_ms.append(abs(int(pred_idx) - gt[stim]) / sr * 1000.0)
+        else:
+            fp += 1
+    fn = max(0, len(gt) - tp)
+    recall = tp / float(len(gt)) if gt else 0.0
+    precision = tp / float(tp + fp) if (tp + fp) > 0 else 0.0
+    f1 = (
+        (2.0 * precision * recall / (precision + recall))
+        if (precision + recall) > 0
+        else 0.0
+    )
+    med_err = float(np.median(errors_ms)) if errors_ms else 0.0
+    return {
+        "mode": str(mode).lower(),
+        "n_gt": len(gt),
+        "n_detected": len(detected),
+        "true_positives": tp,
+        "false_positives": fp,
+        "false_negatives": fn,
+        "recall": float(recall),
+        "precision": float(precision),
+        "f1": float(f1),
+        "median_error_ms": med_err,
+        "n_proposals": n_proposals,
+    }
+
+

@@ -210,6 +210,7 @@ class CandidateScanConfig:
     review_quiet_ms: int = 2000
     reactivation_score_margin: float = 0.15
     accepted_overlap_suppress: float = 0.6
+    show_existing_overlaps: bool = False
     max_scan_sweeps: int = 20000
     algorithm: str = "zscore"
     detector_params: Dict[str, Any] = field(default_factory=dict)
@@ -274,6 +275,9 @@ class CandidateProposal:
     reason: str = ""
     matched_rules: List[Dict[str, Any]] = field(default_factory=list)
     fibre_type: str = ""
+    overlap_unit_name: str = ""
+    overlap_fraction: float = 0.0
+    overlap_count: int = 0
     _mean_waveform: Optional[np.ndarray] = field(
         default=None, repr=False, compare=False
     )
@@ -698,13 +702,110 @@ def _normalize_existing_units(existing_units: Any) -> Dict[str, List[Dict[int, i
                         )
         else:
             for item in value:
-                if isinstance(item, Mapping):
+                if (
+                    isinstance(item, (tuple, list))
+                    and len(item) == 2
+                    and isinstance(item[1], Mapping)
+                ):
+                    maps.append(
+                        {int(k): int(v) for k, v in item[1].items() if v is not None}
+                    )
+                elif isinstance(item, Mapping):
                     maps.append(
                         {int(k): int(v) for k, v in item.items() if v is not None}
                     )
         if maps:
             out[str(channel)] = maps
     return out
+
+
+def _normalize_existing_units_named(
+    existing_units: Optional[Dict[str, Any]],
+) -> Dict[str, List[Tuple[str, Dict[int, int]]]]:
+    """Normalize ``existing_units`` to ``{channel: [(unit_name, {stim: sample}), ...]}``."""
+    out: Dict[str, List[Tuple[str, Dict[int, int]]]] = {}
+    if not existing_units:
+        return out
+    for channel, value in existing_units.items():
+        entries: List[Tuple[str, Dict[int, int]]] = []
+        if value is None:
+            continue
+        if isinstance(value, Mapping):
+            if (
+                value
+                and all(isinstance(k, (int, np.integer)) for k in value.keys())
+                and all(not isinstance(v, Mapping) for v in value.values())
+            ):
+                entries.append(
+                    (
+                        "existing_unit",
+                        {int(k): int(v) for k, v in value.items() if v is not None},
+                    )
+                )
+            else:
+                for u_name, item in value.items():
+                    if isinstance(item, Mapping):
+                        entries.append(
+                            (
+                                str(u_name),
+                                {int(k): int(v) for k, v in item.items() if v is not None},
+                            )
+                        )
+        else:
+            for idx, item in enumerate(value):
+                if (
+                    isinstance(item, (tuple, list))
+                    and len(item) == 2
+                    and isinstance(item[1], Mapping)
+                ):
+                    entries.append(
+                        (
+                            str(item[0] or f"unit_{idx}"),
+                            {int(k): int(v) for k, v in item[1].items() if v is not None},
+                        )
+                    )
+                elif isinstance(item, Mapping):
+                    entries.append(
+                        (
+                            f"unit_{idx}",
+                            {int(k): int(v) for k, v in item.items() if v is not None},
+                        )
+                    )
+        if entries:
+            out[str(channel)] = entries
+    return out
+
+
+def _best_existing_overlap(
+    channel: str,
+    samples_by_sweep: Mapping[int, int],
+    accepted_named: Dict[str, List[Tuple[str, Dict[int, int]]]],
+    tolerance: int,
+) -> Tuple[str, float, int]:
+    """Return ``(unit_name, overlap_fraction, overlap_count)`` for best matching existing unit."""
+    entries = accepted_named.get(channel, [])
+    if not entries or not samples_by_sweep:
+        return "", 0.0, 0
+    hits = list(samples_by_sweep.items())
+    n_hits = float(len(hits))
+    best_name = ""
+    best_frac = 0.0
+    best_count = 0
+    for u_name, unit_map in entries:
+        overlap = 0
+        for stim, sample in hits:
+            unit_sample = unit_map.get(int(stim))
+            if (
+                unit_sample is not None
+                and abs(int(unit_sample) - int(sample)) <= tolerance
+            ):
+                overlap += 1
+        frac = overlap / n_hits
+        if frac > best_frac:
+            best_frac = frac
+            best_name = u_name
+            best_count = overlap
+    return best_name, float(best_frac), int(best_count)
 
 
 def _suppressed_by_accepted(
@@ -714,6 +815,8 @@ def _suppressed_by_accepted(
     tolerance: int,
     config: CandidateScanConfig,
 ) -> bool:
+    if bool(getattr(config, "show_existing_overlaps", False)):
+        return False
     maps = accepted.get(channel, [])
     if not maps or not samples_by_sweep:
         return False
@@ -3186,4 +3289,18 @@ def detect_candidates(
             continue
         kept.append(proposal)
         per_channel[proposal.channel] = per_channel.get(proposal.channel, 0) + 1
+
+    accepted_named = _normalize_existing_units_named(existing_units)
+    if accepted_named:
+        for prop in kept:
+            tol_p = max(
+                1,
+                int(round(max(float(tolerance), float(prop.latency_tolerance_samples)))),
+            )
+            u_name, frac, cnt = _best_existing_overlap(
+                prop.channel, prop.samples_by_sweep, accepted_named, tol_p
+            )
+            prop.overlap_unit_name = u_name
+            prop.overlap_fraction = frac
+            prop.overlap_count = cnt
     return kept

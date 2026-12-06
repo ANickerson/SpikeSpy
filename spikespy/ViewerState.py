@@ -15,7 +15,7 @@ import numpy as np
 import quantities as pq
 from neo import Event
 from neo.io import NixIO, NixIOFr
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -39,6 +39,8 @@ from .dsp.pipeline import (
     DetectionAlgorithm,
     ProposalAssignment,
     default_algorithm_library,
+    deserialize_algorithm_library,
+    serialize_algorithm_library,
 )
 
 from .APTrack_experiment_import import (
@@ -688,6 +690,9 @@ class CandidateUnit:
     proposal_reason: str = ""
     matched_rules: List[Dict[str, Any]] = field(default_factory=list)
     fibre_type: str = ""
+    overlap_unit_name: str = ""
+    overlap_fraction: float = 0.0
+    overlap_count: int = 0
 
     def __post_init__(self):
         if not self.name:
@@ -878,7 +883,9 @@ class ViewerState(QObject):
         self.candidate_units: Dict[int, CandidateUnit] = {}
         self.active_candidate_id: Optional[int] = None
         self.candidate_config: CandidateScanConfig = CandidateScanConfig()
+        self._algorithm_qsettings: Optional[QSettings] = None
         self.algorithm_library: Dict[str, DetectionAlgorithm] = default_algorithm_library()
+        self.load_algorithm_library_from_settings()
         self.auto_scan_live: bool = False
         self._candidate_scan_manager = None
         self._candidate_scan_generation = 0
@@ -1826,9 +1833,9 @@ class ViewerState(QObject):
             return "zoom"
         return ""
 
-    def set_nav_mode(self, mode: str):
+    def set_nav_mode(self, mode: str, *, force: bool = False):
         normalized = self.normalize_nav_mode(mode)
-        if getattr(self, "nav_mode", "") != normalized:
+        if force or getattr(self, "nav_mode", "") != normalized:
             self.nav_mode = normalized
             self.onNavModeChanged.emit(self.nav_mode)
 
@@ -3643,6 +3650,9 @@ class ViewerState(QObject):
             proposal_reason=str(getattr(proposal, "reason", "") or ""),
             fibre_type=str(getattr(proposal, "fibre_type", "") or ""),
             matched_rules=[dict(r) for r in (getattr(proposal, "matched_rules", None) or [])],
+            overlap_unit_name=str(getattr(proposal, "overlap_unit_name", "") or ""),
+            overlap_fraction=float(getattr(proposal, "overlap_fraction", 0.0) or 0.0),
+            overlap_count=int(getattr(proposal, "overlap_count", 0) or 0),
         )
         candidate.tracking_window_ms = self._candidate_tracking_window_ms(candidate)
         candidate.tracking_threshold_mv = self._candidate_threshold_mv(candidate)
@@ -3954,12 +3964,16 @@ class ViewerState(QObject):
         if not erp_by_channel:
             return None
 
-        existing_units: Dict[str, List[Dict[int, int]]] = {}
-        for sg in self.spike_groups:
+        existing_units: Dict[str, List[Tuple[str, Dict[int, int]]]] = {}
+        for u_idx, sg in enumerate(self.spike_groups):
             channel = (
                 getattr(sg, "channel", "")
                 or getattr(sg, "tracking_channel", "")
                 or self._candidate_active_channel()
+            )
+            u_name = (
+                getattr(getattr(sg, "event", None), "name", None)
+                or f"unit_{u_idx}"
             )
             samples: Dict[int, int] = {}
             for stim, item in enumerate(getattr(sg, "idx_arr", None) or []):
@@ -3971,7 +3985,7 @@ class ViewerState(QObject):
                 except (TypeError, ValueError):
                     continue
             if samples:
-                existing_units.setdefault(channel, []).append(samples)
+                existing_units.setdefault(channel, []).append((str(u_name), samples))
 
         candidate_memory = [
             {
@@ -4180,6 +4194,107 @@ class ViewerState(QObject):
     # Detection Algorithm Library (shared by Units & Automatic Proposals)
     # ------------------------------------------------------------------
 
+    def _get_detection_qsettings(self) -> QSettings:
+        qs = getattr(self, "_algorithm_qsettings", None)
+        if qs is not None:
+            return qs
+        return QSettings("SpikeSpy", "SpikeSpy")
+
+    def load_algorithm_library_from_settings(self) -> None:
+        """Load persisted detection algorithms from QSettings on top of built-in defaults."""
+        lib = default_algorithm_library()
+        try:
+            qs = self._get_detection_qsettings()
+            raw = qs.value("detection/algorithm_library_json", "", type=str)
+            if raw:
+                loaded = deserialize_algorithm_library(raw)
+                if loaded:
+                    lib.update(loaded)
+        except Exception:
+            pass
+        self.algorithm_library = lib
+
+    def save_algorithm_library_to_settings(self) -> None:
+        """Persist the current algorithm library to QSettings for reuse across sessions."""
+        try:
+            qs = self._get_detection_qsettings()
+            qs.setValue(
+                "detection/algorithm_library_json",
+                serialize_algorithm_library(self.algorithm_library),
+            )
+            qs.sync()
+        except Exception:
+            pass
+
+    def merge_algorithms_from_segment(self, segment: Any) -> int:
+        """Merge any detection algorithms embedded in a loaded segment's annotations."""
+        if segment is None:
+            return 0
+        ann = getattr(segment, "annotations", None)
+        if not isinstance(ann, dict):
+            return 0
+        raw = ann.get("detection_algorithms_json")
+        if not raw:
+            return 0
+        loaded = deserialize_algorithm_library(raw)
+        if not loaded:
+            return 0
+        added = 0
+        if not hasattr(self, "algorithm_library") or self.algorithm_library is None:
+            self.algorithm_library = default_algorithm_library()
+        for algo_id, algo in loaded.items():
+            if algo_id not in self.algorithm_library or not algo.builtin:
+                self.algorithm_library[algo_id] = algo
+                added += 1
+        if added > 0:
+            self.onAlgorithmLibraryChanged.emit()
+        return added
+
+    def load_user_proposal_presets(self) -> Dict[str, Dict[str, Any]]:
+        """Return user-saved proposal profiles from QSettings."""
+        try:
+            qs = self._get_detection_qsettings()
+            raw = qs.value("detection/user_proposal_presets_json", "", type=str)
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return {
+                        str(k): dict(v)
+                        for k, v in parsed.items()
+                        if str(k).strip() and isinstance(v, dict)
+                    }
+        except Exception:
+            pass
+        return {}
+
+    def save_user_proposal_preset(self, name: str, config_dict: Dict[str, Any]) -> bool:
+        name = str(name or "").strip()
+        if not name or not isinstance(config_dict, dict):
+            return False
+        presets = self.load_user_proposal_presets()
+        presets[name] = dict(config_dict)
+        try:
+            qs = self._get_detection_qsettings()
+            qs.setValue("detection/user_proposal_presets_json", json.dumps(presets))
+            qs.sync()
+            return True
+        except Exception:
+            return False
+
+    def delete_user_proposal_preset(self, name: str) -> bool:
+        name = str(name or "").strip()
+        presets = self.load_user_proposal_presets()
+        if name not in presets:
+            return False
+        del presets[name]
+        try:
+            qs = self._get_detection_qsettings()
+            qs.setValue("detection/user_proposal_presets_json", json.dumps(presets))
+            qs.sync()
+            return True
+        except Exception:
+            return False
+
     def list_detection_algorithms(self) -> List[DetectionAlgorithm]:
         return list((getattr(self, "algorithm_library", None) or {}).values())
 
@@ -4188,11 +4303,15 @@ class ViewerState(QObject):
             return None
         return (getattr(self, "algorithm_library", None) or {}).get(str(algorithm_id))
 
-    def set_detection_algorithm(self, algorithm: DetectionAlgorithm) -> DetectionAlgorithm:
+    def set_detection_algorithm(
+        self, algorithm: DetectionAlgorithm, *, persist: bool = True
+    ) -> DetectionAlgorithm:
         algo = DetectionAlgorithm.from_dict(algorithm)
         if not hasattr(self, "algorithm_library") or self.algorithm_library is None:
             self.algorithm_library = default_algorithm_library()
         self.algorithm_library[algo.id] = algo
+        if persist:
+            self.save_algorithm_library_to_settings()
         self.onAlgorithmLibraryChanged.emit()
         return algo
 
@@ -4203,7 +4322,9 @@ class ViewerState(QObject):
         cloned = existing.clone()
         return self.set_detection_algorithm(cloned)
 
-    def delete_detection_algorithm(self, algorithm_id: str) -> bool:
+    def delete_detection_algorithm(
+        self, algorithm_id: str, *, persist: bool = True
+    ) -> bool:
         lib = getattr(self, "algorithm_library", None) or {}
         if algorithm_id not in lib or len(lib) <= 1:
             return False
@@ -4220,6 +4341,8 @@ class ViewerState(QObject):
                 sg.algorithm_id = ""
                 if hasattr(sg, "event") and hasattr(sg.event, "annotations"):
                     sg.event.annotations["algorithm_id"] = ""
+        if persist:
+            self.save_algorithm_library_to_settings()
         self.onAlgorithmLibraryChanged.emit()
         if changed_cfg:
             self.onCandidateConfigChanged.emit()
@@ -4837,6 +4960,8 @@ class ViewerState(QObject):
         self._peaks = None
         if segment is not None:
             self.segment = segment
+        if self.segment is not None:
+            self.merge_algorithms_from_segment(self.segment)
         if analog_signal is not None:
             self.analog_signal = analog_signal
         if event_signal is not None:
