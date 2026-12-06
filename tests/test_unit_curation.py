@@ -298,3 +298,55 @@ def test_unit_pg_view_embedded_curation_and_compound_undo(qtbot):
     state.undo()
     assert sg.idx_arr[15] is None and sg.idx_arr[19] is None
 
+
+def test_unit_pg_view_2d_heatmap_and_click_to_focus(qtbot):
+    from PySide6.QtCore import Qt
+    from spikespy.UnitPGView import UnitPGView
+
+    erp, detections, _true_samples, sr_hz = _make_synthetic_curation_erp()
+    state = _make_state_with_unit(erp, detections, sr_hz)
+
+    uv = UnitPGView(state=state)
+    qtbot.addWidget(uv)
+    uv.resize(600, 500)
+    uv.show()
+    qtbot.wait(30)
+
+    # Heatmap is visible by default and populated with (n_stims, 2*w + 1)
+    assert uv.is_heatmap_visible() is True
+    img = uv.heatmap_img.image
+    assert img is not None
+    assert img.shape == (24, 2 * uv.w + 1)
+    # Interior gap sweep 15 is populated via interpolated expected latency
+    assert np.isfinite(img[15]).any()
+
+    # Clicking row 14 on heatmap_plot focuses sweep 14 and updates heatmap_cur_line
+    scene_pt = uv.heatmap_plot.vb.mapViewToScene(
+        uv.heatmap_plot.vb.viewRect().center()
+    )
+    # Map exact view coordinate (x=0, y=14) -> scene coordinate
+    from PySide6.QtCore import QPointF
+    scene_pt = uv.heatmap_plot.vb.mapViewToScene(QPointF(0.0, 14.0))
+
+    class _FakeClickEvent:
+        def button(self):
+            return Qt.LeftButton
+
+        def scenePos(self):
+            return scene_pt
+
+    uv._on_click(_FakeClickEvent())
+    assert state.stimno == 14
+    assert float(uv.heatmap_cur_line.value()) == 14.0
+
+    # Toggle visibility & settings round-trip
+    uv.set_heatmap_visible(False)
+    assert uv.is_heatmap_visible() is False
+    saved = uv.get_settings()
+    assert saved["show_heatmap"] is False
+    uv.set_heatmap_visible(True)
+    assert uv.is_heatmap_visible() is True
+    uv.set_settings(saved)
+    assert uv.is_heatmap_visible() is False
+
+

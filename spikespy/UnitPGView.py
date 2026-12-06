@@ -5,7 +5,8 @@ import quantities as pq
 
 import PySide6
 from PySide6 import QtCore
-from PySide6.QtCore import Qt, Signal, Slot, QSignalBlocker
+from PySide6.QtCore import Qt, Signal, Slot, QSignalBlocker, QRectF
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
 )
+import matplotlib.pyplot as plt
 import pyqtgraph as pg
 
 from .ViewerState import ViewerState
@@ -24,6 +26,12 @@ from .helpers import qsignal_throttle, quiet_fail, run_adaptive_render, notify_v
 from .live_orchestrator import LiveFrameConsumerMixin
 from .viewer_worker import get_task_manager, TaskType, TaskPriority
 from .PGNavigation import PGNavigationMixin
+
+
+def _unit_heatmap_lut(name: str = "gray_r", n: int = 256) -> np.ndarray:
+    cmap = plt.get_cmap(name)
+    colors = cmap(np.linspace(0, 1, n))
+    return (colors * 255).astype(np.uint8)
 
 
 class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
@@ -176,6 +184,28 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.main_plot.addItem(self.suggested_curve)
 
         self.main_plot.scene().sigMouseClicked.connect(self._on_click)
+
+        # 2D aligned-snippet heatmap over sweeps (centered on unit spike time)
+        self.heatmap_plot: pg.PlotItem = self.glw.addPlot(row=1, col=0)
+        self.heatmap_plot.setLabel("bottom", "Relative Time", units="samples")
+        self.heatmap_plot.setLabel("left", "Sweep")
+        self.heatmap_plot.invertY(True)
+        self.heatmap_plot.setXLink(self.main_plot)
+
+        self.heatmap_img = pg.ImageItem(axisOrder="row-major")
+        self.heatmap_img.setLookupTable(_unit_heatmap_lut("gray_r"))
+        self.heatmap_zero_line = pg.InfiniteLine(
+            pos=0, angle=90, pen=pg.mkPen("#ef4444", width=1, style=Qt.DashLine)
+        )
+        self.heatmap_cur_line = pg.InfiniteLine(
+            pos=0, angle=0, pen=pg.mkPen("purple", width=1.8)
+        )
+        self.heatmap_plot.addItem(self.heatmap_img)
+        self.heatmap_plot.addItem(self.heatmap_zero_line)
+        self.heatmap_plot.addItem(self.heatmap_cur_line)
+        self._heatmap_n_stims: int = 0
+        self._show_heatmap: bool = True
+
         self.splitter.addWidget(self.glw)
 
         # Collapsible embedded curation drawer
@@ -217,6 +247,15 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
         self.nav_toolbar = QToolBar("Navigation", self)
         self.add_navigation_actions(self.nav_toolbar)
+        self.nav_toolbar.addSeparator()
+        self.act_toggle_heatmap = QAction("Heatmap", self)
+        self.act_toggle_heatmap.setCheckable(True)
+        self.act_toggle_heatmap.setChecked(True)
+        self.act_toggle_heatmap.setToolTip(
+            "Show/hide the 2D sweep-by-time aligned heatmap for this unit"
+        )
+        self.act_toggle_heatmap.toggled.connect(self.set_heatmap_visible)
+        self.nav_toolbar.addAction(self.act_toggle_heatmap)
         self.addToolBar(self.nav_toolbar)
         self.init_navigation()
 
@@ -448,6 +487,7 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self._last_render_key = render_key
 
         self._sync_lines_from_state()
+        self._update_heatmap()
         if self.lines and self.state is not None:
             self._last_highlighted_stim = None
             self.update_curstim_line(self.state.stimno, force=True)
@@ -509,7 +549,9 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             
             self.main_plot.setXRange(-self.w, self.w, padding=0.05)
             self.main_plot.setYRange(ylims[0], ylims[1], padding=0.05)
-        
+
+        self._update_heatmap()
+
         # Update current stim line
         if cur_stim_line and cur_stim_line.get("visible"):
             sample = cur_stim_line.get("sample", 0)
@@ -518,12 +560,114 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self._last_highlighted_stim = None
             self.update_curstim_line(self.state.stimno, force=True)
 
+    def set_heatmap_visible(self, visible: bool) -> None:
+        self._show_heatmap = bool(visible)
+        if hasattr(self, "heatmap_plot") and self.heatmap_plot is not None:
+            self.heatmap_plot.setVisible(self._show_heatmap)
+        if hasattr(self, "act_toggle_heatmap") and self.act_toggle_heatmap.isChecked() != self._show_heatmap:
+            with QSignalBlocker(self.act_toggle_heatmap):
+                self.act_toggle_heatmap.setChecked(self._show_heatmap)
+        if self._show_heatmap:
+            self._update_heatmap()
+
+    def is_heatmap_visible(self) -> bool:
+        return bool(getattr(self, "_show_heatmap", True))
+
+    @quiet_fail
+    def _update_heatmap(self) -> None:
+        """Render the 2D sweep-by-relative-time heatmap centered on the unit's spikes."""
+        if not hasattr(self, "heatmap_img") or self.heatmap_img is None:
+            return
+        if not self._show_heatmap or not self.lines or self.w <= 0:
+            self.heatmap_img.clear()
+            self._heatmap_n_stims = 0
+            return
+
+        w = int(self.w)
+        n_cols = 2 * w + 1
+        n_stims = (
+            len(self.state.event_signal)
+            if self.state is not None and getattr(self.state, "event_signal", None) is not None
+            else 0
+        )
+        max_line_stim = max(self.lines.keys()) + 1 if self.lines else 0
+        n_stims = max(n_stims, max_line_stim)
+        if n_stims <= 0:
+            self.heatmap_img.clear()
+            self._heatmap_n_stims = 0
+            return
+
+        img = np.full((n_stims, n_cols), np.nan, dtype=np.float32)
+
+        # Populate detected sweeps from aligned snippets
+        for stim_idx, arr in self.lines.items():
+            if not (0 <= stim_idx < n_stims) or arr.ndim != 2 or arr.shape[0] == 0:
+                continue
+            xs = np.rint(arr[:, 0]).astype(int) + w
+            ys = arr[:, 1]
+            valid = (xs >= 0) & (xs < n_cols)
+            img[stim_idx, xs[valid]] = ys[valid].astype(np.float32)
+
+        # Fill interior gap sweeps centered on linearly interpolated expected sample
+        # so missed spikes stand out directly along x = 0.
+        erp = self._get_primary_erp()
+        sg = self._get_target_unit()
+        if erp is not None and sg is not None and getattr(sg, "idx_arr", None):
+            erp_mag = erp.magnitude if hasattr(erp, "magnitude") else np.asarray(erp)
+            if erp_mag.ndim == 2 and erp_mag.shape[0] >= n_stims:
+                det_stims: List[int] = []
+                det_samples: List[int] = []
+                for s_idx, item in enumerate(sg.idx_arr):
+                    if item is None or s_idx >= n_stims:
+                        continue
+                    c = int(item[0] if isinstance(item, (tuple, list, np.ndarray)) else item)
+                    det_stims.append(s_idx)
+                    det_samples.append(c)
+                if len(det_stims) >= 2:
+                    det_set = set(det_stims)
+                    s_min, s_max = det_stims[0], det_stims[-1]
+                    for s_gap in range(s_min + 1, s_max):
+                        if s_gap in det_set:
+                            continue
+                        pos = int(np.searchsorted(det_stims, s_gap))
+                        s_l, x_l = det_stims[pos - 1], det_samples[pos - 1]
+                        s_r, x_r = det_stims[pos], det_samples[pos]
+                        t = float(s_gap - s_l) / float(max(1, s_r - s_l))
+                        center = int(round(x_l + t * (x_r - x_l)))
+                        lo = max(0, center - w)
+                        hi = min(erp_mag.shape[1], center + w + 1)
+                        if hi > lo:
+                            dst_lo = lo - (center - w)
+                            dst_hi = dst_lo + (hi - lo)
+                            img[s_gap, dst_lo:dst_hi] = np.asarray(
+                                erp_mag[s_gap, lo:hi], dtype=np.float32
+                            )
+
+        finite = img[np.isfinite(img)]
+        if finite.size == 0:
+            self.heatmap_img.clear()
+            self._heatmap_n_stims = 0
+            return
+
+        lim = float(np.percentile(np.abs(finite), 98))
+        if lim <= 1e-9:
+            lim = float(np.max(np.abs(finite))) or 1.0
+
+        self.heatmap_img.setImage(img, autoLevels=False, levels=(-lim, lim))
+        self.heatmap_img.setRect(QRectF(-w - 0.5, -0.5, float(n_cols), float(n_stims)))
+        self._heatmap_n_stims = n_stims
+        self.heatmap_plot.setYRange(-0.5, n_stims - 0.5, padding=0.02)
+        if self.state is not None:
+            self.heatmap_cur_line.setPos(float(self.state.stimno))
+
     @Slot(int)
     @quiet_fail
     def update_curstim_line(self, stimno: int, force: bool = False):
         if not force and getattr(self, "_last_highlighted_stim", None) == stimno:
             return
         self._last_highlighted_stim = stimno
+        if hasattr(self, "heatmap_cur_line") and self.heatmap_cur_line is not None:
+            self.heatmap_cur_line.setPos(float(stimno))
         if stimno in self.lines:
             line_data = self.lines[stimno]
             self.selected_curve.setData(line_data[:, 0], line_data[:, 1])
@@ -541,7 +685,32 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
     def _on_click(self, event):
         notify_view_selected(self)
-        if self.is_nav_active() or event.button() != Qt.LeftButton or not self.lines or self.state is None:
+        if self.is_nav_active() or event.button() != Qt.LeftButton or self.state is None:
+            return
+
+        # 1. Click inside the 2D heatmap focuses the clicked sweep row
+        if (
+            hasattr(self, "heatmap_plot")
+            and self.heatmap_plot is not None
+            and self.heatmap_plot.isVisible()
+            and hasattr(self.heatmap_plot, "vb")
+            and self.heatmap_plot.sceneBoundingRect().contains(event.scenePos())
+        ):
+            pos = self.heatmap_plot.vb.mapSceneToView(event.scenePos())
+            ydata = pos.y()
+            if not np.isnan(ydata):
+                stim = int(round(float(ydata)))
+                n_events = (
+                    len(self.state.event_signal)
+                    if getattr(self.state, "event_signal", None) is not None
+                    else self._heatmap_n_stims
+                )
+                if 0 <= stim < n_events:
+                    self.state.setStimNo(stim, user_set=True)
+            return
+
+        # 2. Click inside the aligned waveform plot focuses the closest snippet curve
+        if not self.lines:
             return
         if not hasattr(self.main_plot, "vb") or not self.main_plot.sceneBoundingRect().contains(event.scenePos()):
             return
@@ -673,6 +842,7 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
     def get_settings(self) -> Dict[str, Any]:
         return {
+            "show_heatmap": self.is_heatmap_visible(),
             "curation_expanded": self.is_curation_expanded(),
             "curation": self.curation_view.get_settings()
             if hasattr(self, "curation_view") and self.curation_view is not None
@@ -682,6 +852,8 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
     def set_settings(self, settings: Dict[str, Any]) -> None:
         if not isinstance(settings, dict):
             return
+        if "show_heatmap" in settings:
+            self.set_heatmap_visible(bool(settings["show_heatmap"]))
         if "curation" in settings and hasattr(self, "curation_view"):
             self.curation_view.set_settings(settings["curation"])
         if "curation_expanded" in settings:
