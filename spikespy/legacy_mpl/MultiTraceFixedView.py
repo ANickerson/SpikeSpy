@@ -37,6 +37,12 @@ class MultiTraceFixedView(QMatplotlib):
         self.channel_bar.setParent(self)
         self.channel_bar.bindingChanged.connect(self._on_channel_bar_changed)
         self.addToolBar(Qt.TopToolBarArea, self.channel_bar)
+
+        def _on_destroyed(*_args, conns=self.connections):
+            from ..helpers import safe_disconnect_connections
+            safe_disconnect_connections(conns)
+
+        self.destroyed.connect(_on_destroyed)
         self.channel_bar.setVisible(False)
         if state is not None:
             self.channel_bar.setState(state)
@@ -130,16 +136,17 @@ class MultiTraceFixedView(QMatplotlib):
             else:
                 self.update_figure()
 
-        con = self.state.onStimNoChange.connect(_on_live_or_direct)
-        self.connections.append(con)
+        self.state.onStimNoChange.connect(_on_live_or_direct)
+        self.connections.append((self.state.onStimNoChange, _on_live_or_direct))
         if hasattr(self.state, "onChannelChange"):
-            con_ch = self.state.onChannelChange.connect(lambda *args: self.update_figure())
-            self.connections.append(con_ch)
+            _on_ch = lambda *args: self.update_figure()
+            self.state.onChannelChange.connect(_on_ch)
+            self.connections.append((self.state.onChannelChange, _on_ch))
         if hasattr(self.state, "onNewSweep"):
             self._register_live_frames(state, lambda _stimno: self._throttled_update())
         if hasattr(self.state, "onNewSpikeEvents"):
-            con3 = self.state.onNewSpikeEvents.connect(_on_live_or_direct)
-            self.connections.append(con3)
+            self.state.onNewSpikeEvents.connect(_on_live_or_direct)
+            self.connections.append((self.state.onNewSpikeEvents, _on_live_or_direct))
         self.set_scale_setting()
 
         self.plot_update_signal.emit(True)
@@ -230,14 +237,21 @@ class MultiTraceFixedView(QMatplotlib):
         toolbar.addWidget(scale_widget)
         return toolbar
 
-    def unsetCons(self):
+    def unsetCons(self, *args):
         self._unregister_live_frames()
         for con in self.connections:
             try:
-                self.state.disconnect(con)
-            except:
+                if isinstance(con, tuple) and len(con) == 2:
+                    con[0].disconnect(con[1])
+                elif self.state is not None:
+                    self.state.disconnect(con)
+            except Exception:
                 pass
-        self.connections = []
+        self.connections.clear()
+
+    def closeEvent(self, event):
+        self.unsetCons()
+        super().closeEvent(event)
 
     def __del__(self):
         self.unsetCons()

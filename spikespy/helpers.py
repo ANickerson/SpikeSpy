@@ -396,3 +396,36 @@ def connect_mpl_nav_state(
     if hasattr(state, "get_nav_mode"):
         _on_mode_changed(state.get_nav_mode())
 
+
+def safe_disconnect_connections(conns) -> None:
+    """Safely disconnect a list of ``(signal, slot)`` tuples and clear the list.
+
+    Skips bound methods whose owning ``QObject`` C++ wrapper has already been
+    deleted (Qt already auto-disconnected them, and calling ``sig.disconnect``
+    on them in PySide6 6.7 raises a ``SystemError``). Still disconnects plain
+    Python lambdas and closures that Qt does not auto-disconnect.
+    """
+    try:
+        import shiboken6
+    except Exception:
+        shiboken6 = None
+
+    for item in list(conns):
+        if not (isinstance(item, tuple) and len(item) == 2):
+            continue
+        sig, slot = item
+        owner = getattr(slot, "__self__", None)
+        if (
+            shiboken6 is not None
+            and owner is not None
+            and isinstance(owner, QObject)
+            and not shiboken6.isValid(owner)
+        ):
+            continue
+        try:
+            sig.disconnect(slot)
+        except Exception:
+            pass
+    conns.clear()
+
+

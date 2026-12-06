@@ -244,6 +244,16 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self._task_manager = get_task_manager()
         self._viewer_id = f"multitrace_pg_{id(self)}"
 
+        def _on_destroyed(*_args, conns=self.connections, tm=self._task_manager, vid=self._viewer_id):
+            from .helpers import safe_disconnect_connections
+            safe_disconnect_connections(conns)
+            try:
+                tm.unregister_viewer(vid)
+            except Exception:
+                pass
+
+        self.destroyed.connect(_on_destroyed)
+
         # Build UI layout
         self._init_ui()
 
@@ -4428,11 +4438,19 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                 self.polySelect()
         super().keyPressEvent(e)
 
-    def closeEvent(self, event):
-        self.remove_references()
-        # Unregister from task manager
+    def _cleanup_on_destroy(self, *args):
+        try:
+            self.remove_references()
+        except Exception:
+            pass
         if hasattr(self, "_task_manager"):
-            self._task_manager.unregister_viewer(self._viewer_id)
+            try:
+                self._task_manager.unregister_viewer(self._viewer_id)
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        self._cleanup_on_destroy()
         if hasattr(self, "dialogPolySelect") and self.dialogPolySelect is not None:
             self.dialogPolySelect.close()
         if hasattr(self, "settingsDialog") and self.settingsDialog is not None:

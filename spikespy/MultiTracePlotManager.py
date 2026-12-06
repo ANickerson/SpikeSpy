@@ -185,7 +185,7 @@ class MultiTracePlotManager(QWidget):
         if plots_changed is not None:
             try:
                 plots_changed.connect(self.refresh)
-                self._connections.append((plots_changed, self.refresh))
+                self._connections.append((view, plots_changed, self.refresh))
             except (TypeError, RuntimeError):
                 pass
         bar = getattr(view, "channel_bar", None)
@@ -195,7 +195,7 @@ class MultiTracePlotManager(QWidget):
         if binding_changed is not None:
             try:
                 binding_changed.connect(self.refresh)
-                self._connections.append((binding_changed, self.refresh))
+                self._connections.append((bar, binding_changed, self.refresh))
             except (TypeError, RuntimeError):
                 pass
         state = getattr(view, "state", None)
@@ -205,7 +205,7 @@ class MultiTracePlotManager(QWidget):
         if unit_list_changed is not None:
             try:
                 unit_list_changed.connect(self.refresh)
-                self._connections.append((unit_list_changed, self.refresh))
+                self._connections.append((state, unit_list_changed, self.refresh))
             except (TypeError, RuntimeError):
                 pass
         roles_changed = (
@@ -214,15 +214,25 @@ class MultiTracePlotManager(QWidget):
         if roles_changed is not None:
             try:
                 roles_changed.connect(self.refresh)
-                self._connections.append((roles_changed, self.refresh))
+                self._connections.append((state, roles_changed, self.refresh))
             except (TypeError, RuntimeError):
                 pass
 
     def _disconnect_view(self):
-        for sig, slot in self._connections:
+        try:
+            import shiboken6
+        except Exception:
+            shiboken6 = None
+        for entry in self._connections:
+            if len(entry) == 3:
+                emitter, sig, slot = entry
+                if shiboken6 is not None and emitter is not None and not shiboken6.isValid(emitter):
+                    continue
+            else:
+                sig, slot = entry
             try:
                 sig.disconnect(slot)
-            except (TypeError, RuntimeError):
+            except (TypeError, RuntimeError, SystemError):
                 pass
         self._connections.clear()
 

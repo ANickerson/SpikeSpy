@@ -658,8 +658,14 @@ class MdiView(QMainWindow):
             except RuntimeError:
                 pass
 
+        live_dock = getattr(self, "_open_ephys_live_dock", None)
         for dw in all_docks:
             if not include_sidebar and self._is_permanent_sidebar_dock(dw):
+                continue
+            if not include_sidebar and live_dock is not None and dw is live_dock:
+                # Preserve singleton OpenEphysLive dock (DockWidgetDeleteOnClose=False)
+                # across layout switches so an active live stream is never torn down.
+                dw.closeDockWidget()
                 continue
             w = dw.widget()
             # Cancel pending idle draws on canvases before close/deletion
@@ -675,7 +681,8 @@ class MdiView(QMainWindow):
             dw.closeDockWidget()
             self.dock_manager.removeDockWidget(dw)
         self.cur_windows.clear()
-        self._open_ephys_live_dock = None
+        if include_sidebar:
+            self._open_ephys_live_dock = None
         if hasattr(self, "extra_settings_panels"):
             self.extra_settings_panels.clear()
         if include_sidebar:

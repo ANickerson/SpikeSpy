@@ -127,6 +127,16 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         # Background task manager
         self._task_manager = get_task_manager()
         self._viewer_id = f"singletrace_pg_{id(self)}"
+
+        def _on_destroyed(*_args, conns=self.connections, tm=self._task_manager, vid=self._viewer_id):
+            from .helpers import safe_disconnect_connections
+            safe_disconnect_connections(conns)
+            try:
+                tm.unregister_viewer(vid)
+            except Exception:
+                pass
+
+        self.destroyed.connect(_on_destroyed)
         self.conv = _SweepConvProxy(self)
 
         # Graphics items (all persistent; per-sweep updates only call setData/setValue)
@@ -2320,13 +2330,24 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self._update_tracking_controls()
         self._update_template_curve()
 
-    def closeEvent(self, event):
-        self.unset_connections()
-        if hasattr(self, "_conv_flush_timer"):
-            self._conv_flush_timer.stop()
-        if hasattr(self, "_histogram_timer"):
-            self._histogram_timer.stop()
-        # Unregister from task manager
+    def _cleanup_on_destroy(self, *args):
+        try:
+            self.unset_connections()
+        except Exception:
+            pass
+        for timer_attr in ("_conv_flush_timer", "_histogram_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
         if hasattr(self, "_task_manager"):
-            self._task_manager.unregister_viewer(self._viewer_id)
+            try:
+                self._task_manager.unregister_viewer(self._viewer_id)
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        self._cleanup_on_destroy()
         super().closeEvent(event)

@@ -160,34 +160,57 @@ class UnitView(QMatplotlib):
             return
         self.blit_data = self.canvas.copy_from_bbox(self.axes["main"].bbox)
 
+    def _connect_state(self, sig, slot):
+        if not hasattr(self, "_state_connections"):
+            self._state_connections = []
+        sig.connect(slot)
+        self._state_connections.append((sig, slot))
+
+    def _disconnect_state(self, *args):
+        self._unregister_live_frames()
+        for sig, slot in getattr(self, "_state_connections", []):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        if hasattr(self, "_state_connections"):
+            self._state_connections.clear()
+
+    def closeEvent(self, event):
+        self._disconnect_state()
+        super().closeEvent(event)
+
     def setState(self, state):
+        if not hasattr(self, "_state_connections"):
+            self._state_connections = []
+        if not getattr(self, "_destroy_hooked", False):
+            self._destroy_hooked = True
+
+            def _on_destroyed(*_args, conns=self._state_connections):
+                from ..helpers import safe_disconnect_connections
+                safe_disconnect_connections(conns)
+
+            self.destroyed.connect(_on_destroyed)
+        self._disconnect_state()
         super().setState(state)
         if hasattr(self, "channel_bar"):
             self.channel_bar.setState(state)
-        self.state.onStimNoChange.connect(
-            lambda x: (
-                self.schedule_update()
-                if getattr(self.state, "is_streaming", False)
-                else self.update_curstim_line(x)
-            )
+        _on_stim = lambda x: (
+            self.schedule_update()
+            if getattr(self.state, "is_streaming", False)
+            else self.update_curstim_line(x)
         )
-        self.state.onUnitChange.connect(
-            lambda *args: (
-                self.schedule_update()
-                if getattr(self.state, "is_streaming", False)
-                else self.updateAll()
-            )
+        _on_unit = lambda *args: (
+            self.schedule_update()
+            if getattr(self.state, "is_streaming", False)
+            else self.updateAll()
         )
-        self.state.onUnitGroupChange.connect(self.updateAll)
+        self._connect_state(self.state.onStimNoChange, _on_stim)
+        self._connect_state(self.state.onUnitChange, _on_unit)
+        self._connect_state(self.state.onUnitGroupChange, self.updateAll)
         self._register_data_reload(state, self.updateAll)
         if hasattr(self.state, "onNewSpikeEvents"):
-            self.state.onNewSpikeEvents.connect(
-                lambda *args: (
-                    self.schedule_update()
-                    if getattr(self.state, "is_streaming", False)
-                    else self.updateAll()
-                )
-            )
+            self._connect_state(self.state.onNewSpikeEvents, _on_unit)
         if hasattr(self.state, "onChannelChange"):
             self.state.onChannelChange.connect(self.updateAll)
         if hasattr(self.state, "onNewSweep"):

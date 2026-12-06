@@ -16,12 +16,20 @@ class NeoSettingsView(QMainWindow):
         super().__init__(parent)
         layout = QFormLayout()
         self.state = state
+        self._state_connections = []
+
+        def _on_destroyed(*_args, conns=self._state_connections):
+            from .helpers import safe_disconnect_connections
+            safe_disconnect_connections(conns)
+
+        self.destroyed.connect(_on_destroyed)
         if self.state is not None:
-            self.state.onLoadNewFile.connect(
-                lambda: self.populate_comboboxes(self.state.segment)
+            self._connect_state(
+                self.state.onLoadNewFile,
+                self._on_load_new_file,
             )
             if hasattr(self.state, "onChannelChange"):
-                self.state.onChannelChange.connect(self._on_channel_changed)
+                self._connect_state(self.state.onChannelChange, self._on_channel_changed)
         w = QWidget()
         w.setLayout(layout)
         self.setCentralWidget(w)
@@ -105,3 +113,23 @@ class NeoSettingsView(QMainWindow):
             self.eventSignalCombo.findData(self.state.event_signal)
         )
         self.eventSignalCombo.blockSignals(False)
+
+    def _connect_state(self, sig, slot):
+        sig.connect(slot)
+        self._state_connections.append((sig, slot))
+
+    def _disconnect_state(self, *args):
+        for sig, slot in self._state_connections:
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        self._state_connections.clear()
+
+    def _on_load_new_file(self):
+        if self.state is not None:
+            self.populate_comboboxes(self.state.segment)
+
+    def closeEvent(self, event):
+        self._disconnect_state()
+        super().closeEvent(event)

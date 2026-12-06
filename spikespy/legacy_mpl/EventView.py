@@ -118,33 +118,57 @@ class EventView(QtWidgets.QWidget):
         self._throttled_stim_change = qsignal_throttle(self.onStimNoChange, 150, parent=self, weight="heavy")
 
         self.state: ViewerState = None
+        self._state_connections = []
+
+        def _on_destroyed(*_args, conns=self._state_connections):
+            from ..helpers import safe_disconnect_connections
+            safe_disconnect_connections(conns)
+
+        self.destroyed.connect(_on_destroyed)
         self.setState(state)
 
         self.show()
 
+    def _connect_state(self, sig, slot):
+        sig.connect(slot)
+        self._state_connections.append((sig, slot))
+
+    def _disconnect_state(self, *args):
+        for sig, slot in self._state_connections:
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        self._state_connections.clear()
+
+    def closeEvent(self, event):
+        self._disconnect_state()
+        super().closeEvent(event)
+
     def setState(self, state: ViewerState):
+        self._disconnect_state()
         if state is None:
             return
         self.state = state
 
         self.updateModel()
 
-        self.evtChangeConnection = self.state.onStimNoChange.connect(
-            lambda *args: (
+        def _on_stim_change(*args):
+            if getattr(self.state, "is_streaming", False):
                 self._throttled_stim_change()
-                if getattr(self.state, "is_streaming", False)
-                else self.onStimNoChange()
-            )
-        )
-        self.state.onLoadNewFile.connect(self.updateModel)
+            else:
+                self.onStimNoChange()
+
+        def _on_events_updated(*args):
+            if getattr(self.state, "is_streaming", False):
+                self._throttled_update_model()
+            else:
+                self.updateModel()
+
+        self._connect_state(self.state.onStimNoChange, _on_stim_change)
+        self._connect_state(self.state.onLoadNewFile, self.updateModel)
         if hasattr(self.state, "onEventsUpdated"):
-            self.state.onEventsUpdated.connect(
-                lambda *args: (
-                    self._throttled_update_model()
-                    if getattr(self.state, "is_streaming", False)
-                    else self.updateModel()
-                )
-            )
+            self._connect_state(self.state.onEventsUpdated, _on_events_updated)
         # self.state.onUnitChange.connect(lambda x: self.model.resetInternalData())
 
     def updateModel(self):
