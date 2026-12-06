@@ -35,6 +35,12 @@ from PySide6.QtWidgets import (
 from functools import lru_cache
 from neo.core.objectlist import ObjectList
 
+from .dsp.pipeline import (
+    DetectionAlgorithm,
+    ProposalAssignment,
+    default_algorithm_library,
+)
+
 from .APTrack_experiment_import import (
     process_folder as open_aptrack,
     APTrackRecording,
@@ -114,6 +120,7 @@ class tracked_neuron_unit:
     tracking_max_skips: int = 1
     tracking_channel: str = ""
     tracking_algorithm: str = "basic"
+    algorithm_id: str = ""
     tracking_params: dict = field(default_factory=dict)
     _cached_window: Optional[Tuple[int, int]] = None
     _cached_window_len: int = -1
@@ -138,6 +145,7 @@ class tracked_neuron_unit:
         tracking_algorithm: str = "basic",
         tracking_params: dict = None,
         pre_offset_s: float = 0.0,
+        algorithm_id: str = "",
     ):
         self._cached_window = None
         self._cached_window_len = -1
@@ -168,6 +176,7 @@ class tracked_neuron_unit:
         self.tracking_max_skips = int(ann.get("tracking_max_skips", tracking_max_skips))
         self.tracking_channel = str(ann.get("tracking_channel", tracking_channel))
         self.tracking_algorithm = str(ann.get("tracking_algorithm", tracking_algorithm))
+        self.algorithm_id = str(ann.get("algorithm_id", algorithm_id) or "")
         if "tracking_params" in ann and isinstance(ann["tracking_params"], dict):
             self.tracking_params.update(ann["tracking_params"])
 
@@ -179,6 +188,7 @@ class tracked_neuron_unit:
             self.event.annotations["tracking_max_skips"] = self.tracking_max_skips
             self.event.annotations["tracking_channel"] = self.tracking_channel
             self.event.annotations["tracking_algorithm"] = self.tracking_algorithm
+            self.event.annotations["algorithm_id"] = self.algorithm_id
             self.event.annotations["tracking_params"] = self.tracking_params
 
     @property
@@ -651,6 +661,7 @@ class CandidateUnit:
     candidate_id: int
     unit: tracked_neuron_unit
     algorithm: str = "zscore"
+    algorithm_id: str = ""
     detector_params: Dict[str, Any] = field(default_factory=dict)
     template_refined: bool = False
     name: str = "candidate_0"
@@ -731,6 +742,7 @@ class ViewerState(QObject):
     onCandidateSelectionChanged = Signal(int)
     onCandidateScanStateChanged = Signal(bool)
     onCandidateConfigChanged = Signal()
+    onAlgorithmLibraryChanged = Signal()
     onSharedVisualSettingsChanged = Signal(str, dict)
     onProtocolMarkersChanged = Signal()
     onLiveConfigChanged = Signal()
@@ -866,6 +878,7 @@ class ViewerState(QObject):
         self.candidate_units: Dict[int, CandidateUnit] = {}
         self.active_candidate_id: Optional[int] = None
         self.candidate_config: CandidateScanConfig = CandidateScanConfig()
+        self.algorithm_library: Dict[str, DetectionAlgorithm] = default_algorithm_library()
         self.auto_scan_live: bool = False
         self._candidate_scan_manager = None
         self._candidate_scan_generation = 0
@@ -2350,8 +2363,11 @@ class ViewerState(QObject):
                     break
 
         algo = str(getattr(sg, "tracking_algorithm", "basic") or "basic")
+        pipeline_algo = self.get_unit_detection_algorithm(sg)
         matcher = sg._template_matcher
-        if algo == "template":
+        if algo == "template" or (
+            pipeline_algo is not None and pipeline_algo.first_step("template_match") is not None
+        ):
             matcher = self._ensure_template_matcher(unit_idx)
 
         units = getattr(ch_erp, "units", None)
@@ -2371,6 +2387,7 @@ class ViewerState(QObject):
             params=params,
             template_matcher=matcher,
             waveform_units=units,
+            detection_algorithm=pipeline_algo,
         )
         if apply and detections:
             self.apply_tracked_samples(unit_idx, detections, save_undo=save_undo)
@@ -2477,9 +2494,10 @@ class ViewerState(QObject):
                 algo, params = unit_tracking.tracking_params(
                     sg, waveform_units=units_obj
                 )
+                pipeline_algo = self.get_unit_detection_algorithm(sg)
                 matcher = getattr(sg, "_template_matcher", None)
                 getter = None
-                if algo == "template" and matcher is not None:
+                if (algo == "template" or pipeline_algo is not None) and matcher is not None:
                     getter = lambda c, it=item: it.erp_row(c, window_samples)
 
                 hit = unit_tracking.detect_sample(
@@ -2491,6 +2509,8 @@ class ViewerState(QObject):
                     algorithm=algo,
                     template_matcher=matcher,
                     multi_channel_getter=getter,
+                    detection_algorithm=pipeline_algo,
+                    waveform_units=units_obj,
                 )
                 tracked_stims_by_unit[unit_idx].add(stimno)
                 if hit is not None:
@@ -2662,11 +2682,39 @@ class ViewerState(QObject):
                 getattr(sg, "window_size", getattr(sg, "tracking_window_ms", 5.0))
             )
             algorithm = getattr(sg, "tracking_algorithm", "basic") or "basic"
+            pipeline_algo = self.get_unit_detection_algorithm(sg)
 
             detected_sample = None
 
+            # 0. Composable DetectionAlgorithm pipeline path
+            if pipeline_algo is not None:
+                prev_s_val = float(
+                    prev_latency.rescale(pq.s).magnitude
+                    if hasattr(prev_latency, "rescale")
+                    else prev_latency
+                )
+                prev_samp = int(round(prev_s_val * sr))
+                matcher = getattr(sg, "_template_matcher", None)
+                if matcher is None and pipeline_algo.first_step("template_match") is not None:
+                    matcher = self._ensure_template_matcher(unit_idx)
+                wf_units = (
+                    getattr(self.analog_signal, "units", None)
+                    if self.analog_signal is not None
+                    else None
+                )
+                detected_sample = unit_tracking.detect_sample(
+                    sg,
+                    sweep_wf,
+                    sr,
+                    prev_samp,
+                    params=getattr(sg, "tracking_params", None),
+                    template_matcher=matcher,
+                    detection_algorithm=pipeline_algo,
+                    waveform_units=wf_units,
+                )
+
             # 1. Template matching path
-            if algorithm == "template":
+            if pipeline_algo is None and algorithm == "template":
                 matcher = getattr(sg, "_template_matcher", None)
                 if matcher is None:
                     matcher = MultiChannelTemplateMatcher()
@@ -2700,7 +2748,7 @@ class ViewerState(QObject):
                                 detected_sample = s_start + int(np.argmax(snip_scores))
 
             # 2. Check SpikeDetectorRegistry for registered algorithms
-            if detected_sample is None and algorithm != "template":
+            if pipeline_algo is None and detected_sample is None and algorithm != "template":
                 try:
                     from .dsp.detectors import SpikeDetectorRegistry
 
@@ -2725,7 +2773,7 @@ class ViewerState(QObject):
                     )
 
             # 3. Fallback to basic tracking
-            if detected_sample is None and algorithm not in ("template",):
+            if pipeline_algo is None and detected_sample is None and algorithm not in ("template",):
                 detected_sample = basic_tracking.track_sweep_waveform(
                     sweep_wf,
                     sr,
@@ -3288,24 +3336,47 @@ class ViewerState(QObject):
         return names[0] if names else ""
 
     def _candidate_scan_channels(self) -> List[str]:
+        avail = self.get_available_channels()
+        avail_set = set(avail)
+        active = [str(c) for c in (getattr(self, "active_channel_names", None) or []) if c]
+        primary = getattr(self.analog_signal, "name", "") or ""
+        if primary and primary not in active:
+            active.insert(0, primary)
+
+        # If proposal_assignments are active, collect the union of all assigned channel scopes
+        raw_assigns = getattr(self.candidate_config, "proposal_assignments", None) or []
+        enabled_assigns = [
+            ProposalAssignment.from_dict(a)
+            for a in raw_assigns
+            if ProposalAssignment.from_dict(a).enabled
+        ]
+        if enabled_assigns:
+            all_groups = self.get_all_channel_groups() if hasattr(self, "get_all_channel_groups") else {}
+            needed: List[str] = []
+            seen = set()
+            for assign in enabled_assigns:
+                resolved = assign.resolve_channels(
+                    avail if avail else active,
+                    active_channels=active,
+                    channel_groups=all_groups,
+                )
+                for ch in resolved:
+                    if ch not in seen:
+                        seen.add(ch)
+                        needed.append(ch)
+            if needed:
+                return needed
+
         configured = [
             str(c).strip()
             for c in (getattr(self.candidate_config, "scan_channels", None) or [])
             if str(c).strip()
         ]
         if configured:
-            avail = self.get_available_channels()
             if avail:
-                avail_set = set(avail)
                 return [c for c in configured if c in avail_set]
             return configured
-        names = [str(c) for c in (getattr(self, "active_channel_names", None) or []) if c]
-        primary = getattr(self.analog_signal, "name", "") or ""
-        if primary and primary not in names:
-            names.insert(0, primary)
-        if not names and primary:
-            names = [primary]
-        return names
+        return active if active else ([primary] if primary else [])
 
     def _candidate_merge_tolerance_samples(self) -> int:
         sr = self._candidate_sampling_rate()
@@ -3554,6 +3625,7 @@ class ViewerState(QObject):
             candidate_id=candidate_id,
             unit=unit,
             algorithm=proposal.algorithm,
+            algorithm_id=str(getattr(proposal, "algorithm_id", "") or ""),
             detector_params=dict(proposal.detector_params or {}),
             template_refined=bool(proposal.template_refined),
             name=name,
@@ -3935,12 +4007,17 @@ class ViewerState(QObject):
                 if wf is not None:
                     item_copy.params["template_waveform"] = wf
             snapshot_items.append(item_copy)
+        snapshot_assignments: List[ProposalAssignment] = [
+            ProposalAssignment.from_dict(a)
+            for a in (getattr(self.candidate_config, "proposal_assignments", None) or [])
+        ]
         snapshot_cfg = replace(
             self.candidate_config,
             detector_params=dict(self.candidate_config.detector_params or {}),
             enabled_algorithms=list(self.candidate_config.enabled_algorithms or []),
             scan_channels=list(self.candidate_config.scan_channels or []),
             proposal_items=snapshot_items,
+            proposal_assignments=snapshot_assignments,
         )
         stim_times_s = None
         try:
@@ -3953,6 +4030,18 @@ class ViewerState(QObject):
                 stim_times_s = t_all[start : end + 1].copy()
         except Exception:
             stim_times_s = None
+        active_ch = [str(c) for c in (getattr(self, "active_channel_names", None) or []) if c]
+        primary_ch = getattr(self.analog_signal, "name", "") or ""
+        if primary_ch and primary_ch not in active_ch:
+            active_ch.insert(0, primary_ch)
+        algo_lib_snap = {
+            k: v.to_dict() for k, v in (getattr(self, "algorithm_library", None) or {}).items()
+        }
+        ch_groups_snap = (
+            {k: list(v) for k, v in self.get_all_channel_groups().items()}
+            if hasattr(self, "get_all_channel_groups")
+            else {}
+        )
         return {
             "erp_by_channel": erp_by_channel,
             "sampling_rate_hz": self._candidate_sampling_rate(),
@@ -3963,6 +4052,9 @@ class ViewerState(QObject):
             "config": snapshot_cfg,
             "waveform_units": units,
             "stim_times_s": stim_times_s,
+            "algorithm_library": algo_lib_snap,
+            "channel_groups": ch_groups_snap,
+            "active_channels": active_ch,
             "truncated": bool(self._candidate_scan_truncated),
         }
 
@@ -4056,6 +4148,11 @@ class ViewerState(QObject):
                     ProposalDetectorItem.from_dict(item) for item in (value or [])
                 ]
                 continue
+            if key == "proposal_assignments":
+                cfg.proposal_assignments = [
+                    ProposalAssignment.from_dict(item) for item in (value or [])
+                ]
+                continue
             if key == "min_rule_agreement":
                 cfg.min_rule_agreement = max(1, int(value or 1))
                 continue
@@ -4078,6 +4175,73 @@ class ViewerState(QObject):
             self._update_candidate_auto_scan()
         self.onCandidateConfigChanged.emit()
         return cfg
+
+    # ------------------------------------------------------------------
+    # Detection Algorithm Library (shared by Units & Automatic Proposals)
+    # ------------------------------------------------------------------
+
+    def list_detection_algorithms(self) -> List[DetectionAlgorithm]:
+        return list((getattr(self, "algorithm_library", None) or {}).values())
+
+    def get_detection_algorithm(self, algorithm_id: str) -> Optional[DetectionAlgorithm]:
+        if not algorithm_id:
+            return None
+        return (getattr(self, "algorithm_library", None) or {}).get(str(algorithm_id))
+
+    def set_detection_algorithm(self, algorithm: DetectionAlgorithm) -> DetectionAlgorithm:
+        algo = DetectionAlgorithm.from_dict(algorithm)
+        if not hasattr(self, "algorithm_library") or self.algorithm_library is None:
+            self.algorithm_library = default_algorithm_library()
+        self.algorithm_library[algo.id] = algo
+        self.onAlgorithmLibraryChanged.emit()
+        return algo
+
+    def duplicate_detection_algorithm(self, algorithm_id: str) -> Optional[DetectionAlgorithm]:
+        existing = self.get_detection_algorithm(algorithm_id)
+        if existing is None:
+            return None
+        cloned = existing.clone()
+        return self.set_detection_algorithm(cloned)
+
+    def delete_detection_algorithm(self, algorithm_id: str) -> bool:
+        lib = getattr(self, "algorithm_library", None) or {}
+        if algorithm_id not in lib or len(lib) <= 1:
+            return False
+        del lib[algorithm_id]
+        # Clean up any proposal assignments referencing the deleted algorithm
+        fallback_id = next(iter(lib.keys()))
+        changed_cfg = False
+        for assign in getattr(self.candidate_config, "proposal_assignments", None) or []:
+            if assign.algorithm_id == algorithm_id:
+                assign.algorithm_id = fallback_id
+                changed_cfg = True
+        for sg in getattr(self, "spike_groups", None) or []:
+            if getattr(sg, "algorithm_id", "") == algorithm_id:
+                sg.algorithm_id = ""
+                if hasattr(sg, "event") and hasattr(sg.event, "annotations"):
+                    sg.event.annotations["algorithm_id"] = ""
+        self.onAlgorithmLibraryChanged.emit()
+        if changed_cfg:
+            self.onCandidateConfigChanged.emit()
+        return True
+
+    def get_unit_detection_algorithm(self, sg: Any) -> Optional[DetectionAlgorithm]:
+        algo_id = str(getattr(sg, "algorithm_id", "") or "").strip()
+        if not algo_id:
+            return None
+        return self.get_detection_algorithm(algo_id)
+
+    def set_unit_algorithm(self, unit_idx: int, algorithm_id: str) -> bool:
+        if not (0 <= int(unit_idx) < len(self.spike_groups)):
+            return False
+        sg = self.spike_groups[int(unit_idx)]
+        algo_id = str(algorithm_id or "").strip()
+        sg.algorithm_id = algo_id
+        sg._template_matcher = None
+        if hasattr(sg, "event") and hasattr(sg.event, "annotations"):
+            sg.event.annotations["algorithm_id"] = algo_id
+        self.onUnitParamsChanged.emit(int(unit_idx))
+        return True
 
     def set_auto_scan_live(self, enabled: bool) -> None:
         self.auto_scan_live = bool(enabled)
@@ -4143,6 +4307,7 @@ class ViewerState(QObject):
         )
         evt.annotations["tracking_max_skips"] = 3
         evt.annotations["tracking_algorithm"] = candidate.algorithm
+        evt.annotations["algorithm_id"] = str(getattr(candidate, "algorithm_id", "") or "")
         evt.annotations["tracking_params"] = self._candidate_tracking_params(candidate)
         evt.annotations["candidate_source"] = "search"
         evt.annotations["candidate_score"] = float(candidate.score)
@@ -4160,6 +4325,7 @@ class ViewerState(QObject):
             tracking_threshold_mv=float(candidate.tracking_threshold_mv),
             tracking_max_skips=3,
             tracking_algorithm=str(candidate.algorithm),
+            algorithm_id=str(getattr(candidate, "algorithm_id", "") or ""),
             tracking_params=self._candidate_tracking_params(candidate),
         )
         exact_idx: List[Any] = [None for _ in range((len(self.event_signal) if self.event_signal is not None else 0))]

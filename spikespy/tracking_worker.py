@@ -33,6 +33,8 @@ class AsyncTrackingWorker(QRunnable):
         algorithm: str = "basic",
         tracking_params: Optional[Dict[str, Any]] = None,
         callback=None,
+        detection_algorithm: Any = None,
+        waveform_units: Any = None,
     ):
         super().__init__()
         self.unit_idx = int(unit_idx)
@@ -49,13 +51,27 @@ class AsyncTrackingWorker(QRunnable):
         self.algorithm = str(algorithm or "basic")
         self.tracking_params = dict(tracking_params) if tracking_params is not None else {}
         self.callback = callback
+        self.detection_algorithm = detection_algorithm
+        self.waveform_units = waveform_units
         self.signals = WorkerSignals()
 
     @Slot()
     def run(self):
         try:
             detected_sample = None
-            if self.algorithm != "basic":
+            if self.detection_algorithm is not None:
+                from .dsp.pipeline import detect_sweep_with_algorithm
+
+                expected_idx = int(round(self.prev_latency * self.sampling_rate))
+                detected_sample = detect_sweep_with_algorithm(
+                    self.detection_algorithm,
+                    self.sweep_waveform,
+                    self.sampling_rate,
+                    expected_idx=expected_idx,
+                    param_overrides=self.tracking_params,
+                    waveform_units=self.waveform_units,
+                )
+            elif self.algorithm != "basic":
                 try:
                     from .dsp.detectors import SpikeDetectorRegistry
                     detector = SpikeDetectorRegistry.get(self.algorithm)
@@ -76,7 +92,7 @@ class AsyncTrackingWorker(QRunnable):
                         params=params,
                     )
 
-            if detected_sample is None:
+            if detected_sample is None and self.detection_algorithm is None:
                 detected_sample = basic_tracking.track_sweep_waveform(
                     self.sweep_waveform,
                     self.sampling_rate,
@@ -225,6 +241,20 @@ class LiveTrackingManager(QObject):
             )
             algo = getattr(sg, "tracking_algorithm", "basic") or "basic"
             params = getattr(sg, "tracking_params", {}) or {}
+            pipeline_algo = (
+                state.get_unit_detection_algorithm(sg)
+                if hasattr(state, "get_unit_detection_algorithm")
+                else None
+            )
+            if pipeline_algo is not None:
+                from .dsp.pipeline import DetectionAlgorithm
+
+                pipeline_algo = DetectionAlgorithm.from_dict(pipeline_algo.to_dict())
+            wf_units = (
+                getattr(state.analog_signal, "units", None)
+                if getattr(state, "analog_signal", None) is not None
+                else None
+            )
 
             worker = AsyncTrackingWorker(
                 unit_idx=unit_idx,
@@ -237,6 +267,8 @@ class LiveTrackingManager(QObject):
                 window_ms=win_ms,
                 algorithm=algo,
                 tracking_params=params,
+                detection_algorithm=pipeline_algo,
+                waveform_units=wf_units,
             )
             # Connect worker signal to manager slot
             worker.signals.spike_detected.connect(self._on_spike_detected)

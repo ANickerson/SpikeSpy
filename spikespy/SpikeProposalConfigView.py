@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QSignalBlocker, Qt, Slot
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -21,10 +23,13 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from .AlgorithmEditorDialog import AlgorithmEditorDialog
 from .candidate_detection import (
     TEMPLATE_SHAPE_LABELS,
     TEMPLATE_SHAPES,
@@ -32,6 +37,7 @@ from .candidate_detection import (
     ProposalDetectorItem,
 )
 from .dsp.detectors import DetectorParamSpec, SpikeDetectorRegistry
+from .dsp.pipeline import DetectionAlgorithm, ProposalAssignment
 from .ViewerState import ViewerState
 
 PROPOSAL_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -351,6 +357,7 @@ class SpikeProposalConfigView(QWidget):
         self.ensemble_checks: Dict[str, QCheckBox] = {}
         self.extra_param_controls: Dict[str, QWidget] = {}
         self._proposal_items: List[ProposalDetectorItem] = []
+        self._proposal_assignments: List[ProposalAssignment] = []
 
         self.setWindowTitle("Spike Proposal Config")
 
@@ -496,6 +503,77 @@ class SpikeProposalConfigView(QWidget):
                 "padding: 4px 7px; font-size: 11px;"
             )
             return lbl
+
+        # ------------------------------------------------------------------
+        # Detection Algorithms & Channel Scopes (Composable Pipelines)
+        # ------------------------------------------------------------------
+        self.sec_algorithms = _CollapsibleSection(
+            "Detection Algorithms & Channel Scopes",
+            subtitle="assign reusable multi-step algorithms to channels or groups",
+            parent=scroll_content,
+            expanded=True,
+        )
+        algo_sec_w = self.sec_algorithms.content
+        algo_sec_layout = self.sec_algorithms.content_layout
+
+        algo_sec_hint = _make_step_hint(
+            "Add one or more configured detection algorithms (including duplicates) "
+            "and scope each to active channels, a channel group, or a single channel. "
+            "When empty, the classic settings below are used.",
+            algo_sec_w,
+        )
+        algo_sec_layout.addWidget(algo_sec_hint)
+
+        algo_btn_row = QHBoxLayout()
+        algo_btn_row.setSpacing(6)
+        self.btn_add_assignment = QPushButton("+ Add Algorithm", algo_sec_w)
+        self.btn_add_assignment.setToolTip(
+            "Assign a configured detection algorithm to a channel or channel group"
+        )
+        self.btn_add_assignment.clicked.connect(self._on_add_assignment_clicked)
+        algo_btn_row.addWidget(self.btn_add_assignment)
+
+        self.btn_dup_assignment = QPushButton("Duplicate", algo_sec_w)
+        self.btn_dup_assignment.setToolTip(
+            "Duplicate the selected algorithm assignment (e.g. to target another channel or group)"
+        )
+        self.btn_dup_assignment.clicked.connect(self._on_dup_assignment_clicked)
+        algo_btn_row.addWidget(self.btn_dup_assignment)
+
+        self.btn_remove_assignment = QPushButton("Remove", algo_sec_w)
+        self.btn_remove_assignment.setToolTip("Remove the selected algorithm assignment")
+        self.btn_remove_assignment.clicked.connect(self._on_remove_assignment_clicked)
+        algo_btn_row.addWidget(self.btn_remove_assignment)
+
+        algo_btn_row.addStretch(1)
+
+        self.btn_manage_algorithms = QPushButton("⚙ Manage Algorithms…", algo_sec_w)
+        self.btn_manage_algorithms.setToolTip(
+            "Create, edit, or reorder steps in reusable spike detection algorithms"
+        )
+        self.btn_manage_algorithms.clicked.connect(self._on_manage_algorithms_clicked)
+        algo_btn_row.addWidget(self.btn_manage_algorithms)
+        algo_sec_layout.addLayout(algo_btn_row)
+
+        self.table_assignments = QTableWidget(0, 4, algo_sec_w)
+        self.table_assignments.setHorizontalHeaderLabels(
+            ["On", "Algorithm", "Scope", "Pipeline"]
+        )
+        self.table_assignments.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_assignments.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table_assignments.verticalHeader().setVisible(False)
+        self.table_assignments.setMinimumHeight(88)
+        self.table_assignments.setMaximumHeight(200)
+        hdr = self.table_assignments.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table_assignments.setColumnWidth(1, 180)
+        self.table_assignments.setColumnWidth(2, 130)
+        algo_sec_layout.addWidget(self.table_assignments)
+
+        body_layout.addWidget(self.sec_algorithms)
 
         # ------------------------------------------------------------------
         # Step 1: Find Spikes on Each Sweep
@@ -1334,6 +1412,8 @@ class SpikeProposalConfigView(QWidget):
                 ("onOfflineModeChanged", self._update_offline_mode_ui),
                 ("onLoadNewFile", self._on_channels_changed),
                 ("onChannelChange", self._on_channels_changed),
+                ("onChannelGroupsChanged", self._on_channels_changed),
+                ("onAlgorithmLibraryChanged", self._on_algorithm_library_changed),
                 ("onUnitListChanged", self._on_units_changed),
             ]
             for sig_name, slot in mappings:
@@ -1598,11 +1678,16 @@ class SpikeProposalConfigView(QWidget):
                 ProposalDetectorItem.from_dict(it)
                 for it in (getattr(cfg, "proposal_items", None) or [])
             ]
+            self._proposal_assignments = [
+                ProposalAssignment.from_dict(a)
+                for a in (getattr(cfg, "proposal_assignments", None) or [])
+            ]
 
             self._refresh_scan_channels_list()
             self._update_scan_channels_visibility()
             self._refresh_rule_channel_and_shape_combos()
             self._refresh_proposal_items_list()
+            self._refresh_assignments_table()
             self._update_custom_rules_ui_state(auto_expand=bool(self._proposal_items))
             self._update_pipeline_explanations()
             self._refresh_candidates_list()
@@ -2328,6 +2413,7 @@ class SpikeProposalConfigView(QWidget):
             "enabled_algorithms": enabled,
             "scan_channels": self._selected_scan_channels(),
             "proposal_items": [item.to_dict() for item in self._proposal_items],
+            "proposal_assignments": [a.to_dict() for a in self._proposal_assignments],
             "min_rule_agreement": int(self.spin_min_rule_agreement.value()),
             "harmonize_across_channels": bool(
                 self.chk_harmonize_across_channels.isChecked()
@@ -2583,6 +2669,206 @@ class SpikeProposalConfigView(QWidget):
         if not self._syncing:
             self._refresh_scan_channels_list()
             self._refresh_rule_channel_and_shape_combos()
+            self._refresh_assignments_table()
+
+    # ------------------------------------------------------------------
+    # Detection Algorithm Assignments Table (Simplified Pipeline Workflow)
+    # ------------------------------------------------------------------
+    def _available_algorithms(self) -> List[DetectionAlgorithm]:
+        if self.state is not None and hasattr(self.state, "list_detection_algorithms"):
+            return self.state.list_detection_algorithms()
+        from .dsp.pipeline import default_algorithms
+
+        return default_algorithms()
+
+    def _build_scope_options(self) -> List[tuple[str, tuple[str, List[str]]]]:
+        """Return ``[(label, (channel_scope, channels)), ...]`` for the scope combo."""
+        options: List[tuple[str, tuple[str, List[str]]]] = [
+            ("Active Channels", ("active", [])),
+            ("All Channels", ("all", [])),
+        ]
+        if self.state is not None and hasattr(self.state, "get_all_channel_groups"):
+            for grp_name, chs in (self.state.get_all_channel_groups() or {}).items():
+                if grp_name and chs:
+                    options.append(
+                        (f"Group: {grp_name} ({len(chs)})", (f"group:{grp_name}", []))
+                    )
+        avail_chs = (
+            self.state.get_available_channels()
+            if self.state is not None and hasattr(self.state, "get_available_channels")
+            else []
+        )
+        for ch in avail_chs:
+            options.append((f"Channel: {ch}", ("channels", [str(ch)])))
+        return options
+
+    def _refresh_assignments_table(self) -> None:
+        if not hasattr(self, "table_assignments"):
+            return
+        algos = self._available_algorithms()
+        algo_by_id = {a.id: a for a in algos}
+        scope_options = self._build_scope_options()
+
+        prev_row = self.table_assignments.currentRow()
+        was_syncing = self._syncing
+        self._syncing = True
+        try:
+            self.table_assignments.setRowCount(len(self._proposal_assignments))
+            for row_idx, assign in enumerate(self._proposal_assignments):
+                chk = QCheckBox(self.table_assignments)
+                chk.setChecked(bool(assign.enabled))
+                chk.toggled.connect(
+                    lambda checked, r=row_idx: self._on_assignment_enabled_toggled(
+                        r, checked
+                    )
+                )
+                chk_wrap = QWidget(self.table_assignments)
+                chk_lay = QHBoxLayout(chk_wrap)
+                chk_lay.setContentsMargins(6, 0, 6, 0)
+                chk_lay.setAlignment(Qt.AlignCenter)
+                chk_lay.addWidget(chk)
+                self.table_assignments.setCellWidget(row_idx, 0, chk_wrap)
+
+                combo_algo = QComboBox(self.table_assignments)
+                for a in algos:
+                    combo_algo.addItem(a.name, a.id)
+                a_idx = combo_algo.findData(assign.algorithm_id)
+                if a_idx < 0 and combo_algo.count() > 0:
+                    a_idx = 0
+                if a_idx >= 0:
+                    combo_algo.setCurrentIndex(a_idx)
+                combo_algo.currentIndexChanged.connect(
+                    lambda _i, r=row_idx, cb=combo_algo: self._on_assignment_algo_changed(
+                        r, str(cb.currentData() or "")
+                    )
+                )
+                self.table_assignments.setCellWidget(row_idx, 1, combo_algo)
+
+                combo_scope = QComboBox(self.table_assignments)
+                selected_scope_idx = -1
+                for opt_idx, (label, payload) in enumerate(scope_options):
+                    combo_scope.addItem(label, payload)
+                    sc, chs = payload
+                    if sc == assign.channel_scope and (
+                        sc != "channels" or list(chs) == list(assign.channels)
+                    ):
+                        selected_scope_idx = opt_idx
+                if selected_scope_idx < 0:
+                    custom_label = assign.scope_label()
+                    combo_scope.addItem(
+                        custom_label, (assign.channel_scope, list(assign.channels))
+                    )
+                    selected_scope_idx = combo_scope.count() - 1
+                combo_scope.setCurrentIndex(selected_scope_idx)
+                combo_scope.currentIndexChanged.connect(
+                    lambda _i, r=row_idx, cb=combo_scope: self._on_assignment_scope_changed(
+                        r, cb.currentData()
+                    )
+                )
+                self.table_assignments.setCellWidget(row_idx, 2, combo_scope)
+
+                algo_obj = algo_by_id.get(assign.algorithm_id)
+                summary_text = algo_obj.summary() if algo_obj else assign.algorithm_id
+                item_sum = QTableWidgetItem(summary_text)
+                item_sum.setFlags(item_sum.flags() & ~Qt.ItemIsEditable)
+                item_sum.setToolTip(summary_text)
+                self.table_assignments.setItem(row_idx, 3, item_sum)
+
+            if 0 <= prev_row < self.table_assignments.rowCount():
+                self.table_assignments.selectRow(prev_row)
+            elif self.table_assignments.rowCount() > 0:
+                self.table_assignments.selectRow(0)
+
+            enabled_n = sum(1 for a in self._proposal_assignments if a.enabled)
+            total_n = len(self._proposal_assignments)
+            self.sec_algorithms.set_badge(
+                f"({enabled_n}/{total_n} active)" if total_n > 0 else ""
+            )
+            has_sel = self.table_assignments.rowCount() > 0
+            self.btn_dup_assignment.setEnabled(has_sel)
+            self.btn_remove_assignment.setEnabled(has_sel)
+        finally:
+            self._syncing = was_syncing
+
+    def _on_add_assignment_clicked(self) -> None:
+        algos = self._available_algorithms()
+        default_id = algos[0].id if algos else "balanced_zscore_template"
+        self._proposal_assignments.append(
+            ProposalAssignment(algorithm_id=default_id, channel_scope="active")
+        )
+        self._refresh_assignments_table()
+        self.table_assignments.selectRow(len(self._proposal_assignments) - 1)
+        self._push_config_to_state()
+
+    def _on_dup_assignment_clicked(self) -> None:
+        row = self.table_assignments.currentRow()
+        if not (0 <= row < len(self._proposal_assignments)):
+            return
+        cloned = self._proposal_assignments[row].clone()
+        self._proposal_assignments.insert(row + 1, cloned)
+        self._refresh_assignments_table()
+        self.table_assignments.selectRow(row + 1)
+        self._push_config_to_state()
+
+    def _on_remove_assignment_clicked(self) -> None:
+        row = self.table_assignments.currentRow()
+        if not (0 <= row < len(self._proposal_assignments)):
+            return
+        self._proposal_assignments.pop(row)
+        self._refresh_assignments_table()
+        self._push_config_to_state()
+
+    def _on_assignment_enabled_toggled(self, row: int, checked: bool) -> None:
+        if self._syncing or not (0 <= row < len(self._proposal_assignments)):
+            return
+        self._proposal_assignments[row].enabled = bool(checked)
+        enabled_n = sum(1 for a in self._proposal_assignments if a.enabled)
+        self.sec_algorithms.set_badge(
+            f"({enabled_n}/{len(self._proposal_assignments)} active)"
+        )
+        self._push_config_to_state()
+
+    def _on_assignment_algo_changed(self, row: int, algo_id: str) -> None:
+        if self._syncing or not (0 <= row < len(self._proposal_assignments)) or not algo_id:
+            return
+        self._proposal_assignments[row].algorithm_id = algo_id
+        algo_obj = (
+            self.state.get_detection_algorithm(algo_id)
+            if self.state is not None and hasattr(self.state, "get_detection_algorithm")
+            else None
+        )
+        item = self.table_assignments.item(row, 3)
+        if item is not None and algo_obj is not None:
+            item.setText(algo_obj.summary())
+            item.setToolTip(algo_obj.summary())
+        self._push_config_to_state()
+
+    def _on_assignment_scope_changed(self, row: int, payload: Any) -> None:
+        if self._syncing or not (0 <= row < len(self._proposal_assignments)):
+            return
+        if isinstance(payload, tuple) and len(payload) == 2:
+            scope, channels = payload
+            self._proposal_assignments[row].channel_scope = str(scope)
+            self._proposal_assignments[row].channels = [str(c) for c in (channels or [])]
+            self._push_config_to_state()
+
+    def _on_manage_algorithms_clicked(self) -> None:
+        if self.state is None:
+            return
+        initial_id = None
+        row = self.table_assignments.currentRow()
+        if 0 <= row < len(self._proposal_assignments):
+            initial_id = self._proposal_assignments[row].algorithm_id
+        dlg = AlgorithmEditorDialog(
+            state=self.state, parent=self, initial_algorithm_id=initial_id
+        )
+        dlg.exec()
+        self._refresh_assignments_table()
+
+    @Slot()
+    def _on_algorithm_library_changed(self) -> None:
+        if not self._syncing:
+            self._refresh_assignments_table()
 
     @Slot()
     def _on_units_changed(self, *args) -> None:
@@ -2685,6 +2971,7 @@ class SpikeProposalConfigView(QWidget):
             )
         self._refresh_scan_channels_list()
         self._refresh_rule_channel_and_shape_combos()
+        self._refresh_assignments_table()
 
     # ------------------------------------------------------------------
     # Perspective Settings Persistence
@@ -2693,6 +2980,10 @@ class SpikeProposalConfigView(QWidget):
         if self.state is not None:
             data = asdict(self.state.candidate_config)
             data["auto_scan_live"] = bool(getattr(self.state, "auto_scan_live", False))
+            if hasattr(self.state, "algorithm_library"):
+                data["algorithm_library"] = {
+                    k: v.to_dict() for k, v in self.state.algorithm_library.items()
+                }
         else:
             data = self._collect_config_kwargs()
             data["auto_scan_live"] = bool(self.chk_auto_scan.isChecked())
@@ -2702,6 +2993,16 @@ class SpikeProposalConfigView(QWidget):
     def set_settings(self, settings: Optional[Dict[str, Any]]) -> None:
         if not isinstance(settings, dict):
             return
+        if (
+            self.state is not None
+            and isinstance(settings.get("algorithm_library"), dict)
+            and hasattr(self.state, "set_detection_algorithm")
+        ):
+            for algo_dict in settings["algorithm_library"].values():
+                self.state.set_detection_algorithm(
+                    DetectionAlgorithm.from_dict(algo_dict)
+                )
+
         preset_name = settings.get("preset")
         if isinstance(preset_name, str):
             with QSignalBlocker(self.combo_preset):

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
 )
 
+from .AlgorithmEditorDialog import AlgorithmEditorDialog
 from .ViewerState import ViewerState
 from .live_orchestrator import LiveFrameConsumerMixin
 from .ChannelGroupBar import ChannelGroupDialog
@@ -139,6 +140,11 @@ class SpikeGroupTableView(LiveFrameConsumerMixin, QWidget):
                 state.onCandidateScanStateChanged.connect(
                     self._on_candidate_scan_state
                 )
+            if hasattr(state, "onAlgorithmLibraryChanged"):
+                self._state_connections.append(
+                    (state.onAlgorithmLibraryChanged, self.update)
+                )
+                state.onAlgorithmLibraryChanged.connect(self.update)
 
         self.tbl.setSelectionBehavior(QTableView.SelectRows)
         # self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -168,11 +174,17 @@ class SpikeGroupTableView(LiveFrameConsumerMixin, QWidget):
             "Configure spike proposal algorithm, detector parameters, and search settings"
         )
         self.proposalConfigButton.clicked.connect(self._open_proposal_config_view)
+        self.algorithmsButton = QPushButton("⚙ Algorithms...")
+        self.algorithmsButton.setToolTip(
+            "Create and edit reusable multi-step spike detection algorithms"
+        )
+        self.algorithmsButton.clicked.connect(self._open_algorithm_editor)
         self.candidateStatusLabel = QLabel("")
         self.candidateStatusLabel.setContentsMargins(4, 0, 4, 0)
         button_layout.addWidget(self.scanButton)
         button_layout.addWidget(self.autoButton)
         button_layout.addWidget(self.proposalConfigButton)
+        button_layout.addWidget(self.algorithmsButton)
         button_layout.addWidget(self.candidateStatusLabel)
         button_layout.addStretch(1)  # Push buttons to the right
         self.acceptCandidateButton = QPushButton("✓ Accept Candidate")
@@ -219,6 +231,9 @@ class SpikeGroupTableView(LiveFrameConsumerMixin, QWidget):
         self.tbl.selectionModel().selectionChanged.connect(self.set_selection)
         self.tbl.setItemDelegateForColumn(
             4, ComboBoxDelegate(self, ["cm", "ch", "cmh", "cmihi", "cmih"])
+        )
+        self.tbl.setItemDelegateForColumn(
+            11, AlgorithmComboDelegate(self, state=self.state)
         )
 
         self.addButton.clicked.disconnect()
@@ -992,6 +1007,24 @@ class SpikeGroupTableView(LiveFrameConsumerMixin, QWidget):
             return top_win.newWindow("SpikeProposalConfig")
         return None
 
+    @Slot()
+    def _open_algorithm_editor(self):
+        if self.state is None:
+            return None
+        initial_id = None
+        try:
+            sg = self.state.getUnitGroup()
+            if sg is not None and getattr(sg, "algorithm_id", ""):
+                initial_id = str(sg.algorithm_id)
+        except Exception:
+            pass
+        dlg = AlgorithmEditorDialog(
+            state=self.state, parent=self, initial_algorithm_id=initial_id
+        )
+        dlg.exec()
+        self.update()
+        return dlg
+
 
 class SpikeGroupTableView2(QTableView):
     pass
@@ -1029,6 +1062,32 @@ class ComboBoxDelegate(QStyledItemDelegate):
         model.setData(index, editor.currentText(), Qt.EditRole)
 
 
+class AlgorithmComboDelegate(QStyledItemDelegate):
+    """Combo-box delegate for assigning a configured DetectionAlgorithm to a unit."""
+
+    def __init__(self, parent=None, state: Optional[ViewerState] = None):
+        super().__init__(parent)
+        self._state = state
+
+    def createEditor(self, parent, option, index):
+        combo = QComboBox(parent)
+        combo.addItem("(Default / Legacy)", "")
+        if self._state is not None and hasattr(self._state, "list_detection_algorithms"):
+            for algo in self._state.list_detection_algorithms():
+                combo.addItem(algo.name, algo.id)
+        return combo
+
+    def setEditorData(self, editor, index):
+        algo_id = index.model().data(index, Qt.EditRole) or ""
+        idx = editor.findData(str(algo_id))
+        if idx >= 0:
+            editor.setCurrentIndex(idx)
+
+    def setModelData(self, editor, model, index):
+        algo_id = str(editor.currentData() or "")
+        model.setData(index, algo_id, Qt.EditRole)
+
+
 class SpikeGroupTableModel(QAbstractTableModel):
     def __init__(self, spikegroups_func=None, candidates_func=None, state=None):
         """
@@ -1046,7 +1105,7 @@ class SpikeGroupTableModel(QAbstractTableModel):
         self._rows: List[Tuple[str, int]] = [("unit", i) for i in range(len(self.spikegroups or []))]
         self._last_candidate_ids: Tuple[int, ...] = ()
         self._in_model_update = False
-        self.headers = ["name", "start", "end", "N", "type", "notes", "channel", "neighbors", "track", "win (ms)", "thresh (mV)"]
+        self.headers = ["name", "start", "end", "N", "type", "notes", "channel", "neighbors", "track", "win (ms)", "thresh (mV)", "algorithm"]
         self.annotations_to_show = {
             "notes": "notes",
             "type": "fibre_type",
@@ -1221,6 +1280,13 @@ class SpikeGroupTableModel(QAbstractTableModel):
                 return float(candidate.tracking_window_ms)
             if column == 10:
                 return float(candidate.tracking_threshold_mv)
+            if column == 11:
+                algo_id = str(getattr(candidate, "algorithm_id", "") or "")
+                if algo_id and self._state is not None and hasattr(self._state, "get_detection_algorithm"):
+                    algo_obj = self._state.get_detection_algorithm(algo_id)
+                    if algo_obj is not None:
+                        return algo_obj.name
+                return str(getattr(candidate, "algorithm", "") or "")
             return ""
         if role == Qt.EditRole:
             if column == 0:
@@ -1472,6 +1538,21 @@ class SpikeGroupTableModel(QAbstractTableModel):
                 return sg
             return None
 
+        # Column 11: algorithm
+        if column == 11:
+            algo_id = str(getattr(sg, "algorithm_id", "") or "")
+            if role == Qt.EditRole:
+                return algo_id
+            if role == Qt.DisplayRole:
+                if algo_id and self._state is not None and hasattr(self._state, "get_detection_algorithm"):
+                    algo_obj = self._state.get_detection_algorithm(algo_id)
+                    if algo_obj is not None:
+                        return algo_obj.name
+                return str(getattr(sg, "tracking_algorithm", "basic") or "basic")
+            if role == "SPIKEGROUP_ROLE":
+                return sg
+            return None
+
         if role == Qt.DisplayRole or role == Qt.EditRole:
             if column == 0:  # name / SpikeID
                 return getattr(sg.event, "name", None) or item[1]
@@ -1583,6 +1664,16 @@ class SpikeGroupTableModel(QAbstractTableModel):
                     sg.event.annotations["tracking_threshold_mv"] = float(value)
                 self.dataChanged.emit(index, index)
                 return True
+            elif column == 11:  # algorithm
+                algo_id = str(value or "").strip()
+                if self._state is not None and hasattr(self._state, "set_unit_algorithm"):
+                    self._state.set_unit_algorithm(int(item[1]), algo_id)
+                else:
+                    sg.algorithm_id = algo_id
+                    if hasattr(sg, "event") and hasattr(sg.event, "annotations"):
+                        sg.event.annotations["algorithm_id"] = algo_id
+                self.dataChanged.emit(index, index)
+                return True
 
         return False
 
@@ -1596,8 +1687,8 @@ class SpikeGroupTableModel(QAbstractTableModel):
         # Column 8: UserCheckable + Editable
         if index.column() == 8:
             flags |= Qt.ItemIsUserCheckable | Qt.ItemIsEditable
-        # Columns 0, 4, 5, 6, 7, 9, 10: Editable
-        elif index.column() in (0, 4, 5, 6, 7, 9, 10):
+        # Columns 0, 4, 5, 6, 7, 9, 10, 11: Editable
+        elif index.column() in (0, 4, 5, 6, 7, 9, 10, 11):
             flags |= Qt.ItemIsEditable
         return flags
 

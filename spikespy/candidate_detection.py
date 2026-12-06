@@ -15,7 +15,7 @@ Optional multi-channel template refinement uses the Qt-free parts of
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Any,
     Callable,
@@ -32,6 +32,14 @@ from scipy.signal import fftconvolve, find_peaks
 
 from . import unit_tracking
 from .dsp.detectors import SpikeDetectorRegistry
+from .dsp.pipeline import (
+    DetectionAlgorithm,
+    ProposalAssignment,
+    _apply_step_overrides,
+    _snippet_corr,
+    _synthetic_template,
+    default_algorithm_library,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +216,7 @@ class CandidateScanConfig:
     enabled_algorithms: List[str] = field(default_factory=list)
     scan_channels: List[str] = field(default_factory=list)
     proposal_items: List[ProposalDetectorItem] = field(default_factory=list)
+    proposal_assignments: List[ProposalAssignment] = field(default_factory=list)
     min_rule_agreement: int = 1
     harmonize_across_channels: bool = False
     template_refine: bool = True
@@ -255,6 +264,7 @@ class CandidateProposal:
     snr: float = 0.0
     neighbor_support: float = 0.0
     algorithm: str = "zscore"
+    algorithm_id: str = ""
     detector_params: Dict[str, Any] = field(default_factory=dict)
     template_refined: bool = False
     evidence: CandidateEvidence = field(default_factory=CandidateEvidence)
@@ -2143,7 +2153,9 @@ def _harmonize_rule_proposals(
                 snr=best_snr,
                 neighbor_support=float(evidence.footprint_score),
                 algorithm=primary.algorithm,
+                algorithm_id=str(getattr(primary, "algorithm_id", "") or ""),
                 detector_params=dict(primary.detector_params or {}),
+                template_refined=bool(any(getattr(p, "template_refined", False) for p in grp)),
                 evidence=evidence,
                 threshold_signal=float(primary.threshold_signal),
                 signal_units=str(primary.signal_units),
@@ -2338,6 +2350,213 @@ def _detect_channel_ads_proposals(
     return out
 
 
+def _compile_algorithm_assignment(
+    algo: DetectionAlgorithm,
+    assignment: ProposalAssignment,
+    base_config: CandidateScanConfig,
+    target_channels: List[str],
+) -> Tuple[ProposalDetectorItem, CandidateScanConfig, List[Tuple[str, Dict[str, Any]]]]:
+    """Compile a DetectionAlgorithm + ProposalAssignment into per-assignment scan settings.
+
+    Returns ``(detector_item, assign_config, refine_filters)`` where
+    ``refine_filters`` lists per-peak refine steps (``latency_window``,
+    ``snr_gate``, canonical ``template_match``) to apply after peak extraction.
+    """
+    overrides = assignment.param_overrides or {}
+    detect_item: Optional[ProposalDetectorItem] = None
+    blank_ms = float(base_config.blank_ms)
+    max_latency_ms = float(base_config.max_latency_ms)
+    min_peak_dist_ms = float(base_config.min_peak_distance_ms)
+    template_refine = False
+    template_corr = float(base_config.template_corr_threshold)
+    max_tpl_sweeps = int(base_config.max_template_refine_sweeps)
+    use_tracking = False
+    tracking_window_ms = float(base_config.tracking_window_ms)
+    tracking_max_skips = int(base_config.tracking_max_skips)
+    adaptive_tracking = bool(base_config.adaptive_tracking)
+    min_hits = int(base_config.min_hits)
+    max_jitter_ms = float(base_config.max_jitter_ms)
+    use_ads = False
+    ads_window_ms = float(base_config.ads_match_window_ms)
+    refine_filters: List[Tuple[str, Dict[str, Any]]] = []
+
+    rule_label = assignment.name or f"{algo.name} [{assignment.scope_label()}]"
+
+    for idx, step_cfg in enumerate(algo.steps):
+        if not step_cfg.enabled:
+            continue
+        p = _apply_step_overrides(idx, step_cfg, overrides)
+        st = step_cfg.step_type
+
+        if st == "zscore_detect" and detect_item is None:
+            blank_ms = float(p.get("blank_ms", blank_ms))
+            min_peak_dist_ms = float(p.get("min_distance_ms", min_peak_dist_ms))
+            detect_item = ProposalDetectorItem(
+                algorithm="zscore",
+                channels=list(target_channels),
+                threshold=float(p.get("z_thresh", 3.0)),
+                threshold_unit="std",
+                polarity=str(p.get("polarity", "both")),
+                enabled=True,
+                name=rule_label,
+                weight=float(assignment.weight),
+                params={
+                    "use_mad": bool(p.get("use_mad", True)),
+                    "min_distance_ms": min_peak_dist_ms,
+                },
+            )
+        elif st == "peak_threshold_detect" and detect_item is None:
+            blank_ms = float(p.get("blank_ms", blank_ms))
+            min_peak_dist_ms = float(p.get("min_distance_ms", min_peak_dist_ms))
+            detect_item = ProposalDetectorItem(
+                algorithm="peak_crossing",
+                channels=list(target_channels),
+                threshold=float(p.get("threshold", 0.05)),
+                threshold_unit=str(p.get("threshold_unit", "mV")),
+                polarity=str(p.get("polarity", "both")),
+                enabled=True,
+                name=rule_label,
+                weight=float(assignment.weight),
+                params={"min_distance_ms": min_peak_dist_ms},
+            )
+        elif st == "wavelet_detect" and detect_item is None:
+            blank_ms = float(p.get("blank_ms", blank_ms))
+            min_peak_dist_ms = float(p.get("min_distance_ms", min_peak_dist_ms))
+            detect_item = ProposalDetectorItem(
+                algorithm="wavelet",
+                channels=list(target_channels),
+                threshold=float(p.get("threshold_sigma", 3.0)),
+                threshold_unit="std",
+                enabled=True,
+                name=rule_label,
+                weight=float(assignment.weight),
+                params={
+                    "wavelet": str(p.get("wavelet", "sym7")),
+                    "level": int(p.get("level", 5)),
+                    "min_distance_ms": min_peak_dist_ms,
+                },
+            )
+        elif st == "template_detect" and detect_item is None:
+            blank_ms = float(p.get("blank_ms", blank_ms))
+            detect_item = ProposalDetectorItem(
+                algorithm="template",
+                channels=list(target_channels),
+                threshold=float(p.get("corr_threshold", 0.6)),
+                threshold_unit="corr",
+                template_shape=str(p.get("template_shape", "biphasic_neg_pos")),
+                template_width_ms=float(p.get("template_width_ms", 2.0)),
+                enabled=True,
+                name=rule_label,
+                weight=float(assignment.weight),
+                params={},
+            )
+        elif st == "template_match":
+            template_refine = True
+            template_corr = float(p.get("corr_threshold", template_corr))
+            max_tpl_sweeps = int(p.get("max_refine_sweeps", max_tpl_sweeps))
+            src = str(p.get("template_source", "auto"))
+            if src != "auto":
+                refine_filters.append(("template_match", dict(p)))
+        elif st == "latency_window":
+            lo_ms = float(p.get("min_latency_ms", 0.0))
+            hi_ms = float(p.get("max_latency_ms", 0.0))
+            if lo_ms > blank_ms:
+                blank_ms = lo_ms
+            if hi_ms > 0:
+                max_latency_ms = hi_ms
+            refine_filters.append(("latency_window", dict(p)))
+        elif st == "snr_gate":
+            refine_filters.append(("snr_gate", dict(p)))
+        elif st == "latency_continuity":
+            use_tracking = True
+            tracking_window_ms = float(p.get("window_ms", tracking_window_ms))
+            tracking_max_skips = int(p.get("max_skips", tracking_max_skips))
+            adaptive_tracking = bool(p.get("adaptive_drift", adaptive_tracking))
+            min_hits = int(p.get("min_hits", min_hits))
+            max_jitter_ms = float(p.get("max_jitter_ms", max_jitter_ms))
+        elif st == "ads_drift":
+            use_ads = True
+            ads_window_ms = float(p.get("match_window_ms", ads_window_ms))
+
+    if detect_item is None:
+        detect_item = ProposalDetectorItem(
+            algorithm="zscore",
+            channels=list(target_channels),
+            threshold=float(base_config.min_peak_snr),
+            threshold_unit="std",
+            polarity="both",
+            enabled=True,
+            name=rule_label,
+            weight=float(assignment.weight),
+        )
+
+    assign_cfg = replace(
+        base_config,
+        blank_ms=blank_ms,
+        max_latency_ms=max_latency_ms,
+        min_peak_distance_ms=min_peak_dist_ms,
+        min_hits=min_hits,
+        max_jitter_ms=max_jitter_ms,
+        template_refine=template_refine,
+        template_corr_threshold=template_corr,
+        max_template_refine_sweeps=max_tpl_sweeps,
+        use_tracking=use_tracking,
+        tracking_window_ms=tracking_window_ms,
+        tracking_max_skips=tracking_max_skips,
+        adaptive_tracking=adaptive_tracking,
+        use_ads_discovery=use_ads,
+        ads_match_window_ms=ads_window_ms,
+    )
+    return detect_item, assign_cfg, refine_filters
+
+
+def _apply_refine_filters_to_row(
+    row: _PeakRow,
+    trace: np.ndarray,
+    fs_hz: float,
+    refine_filters: List[Tuple[str, Dict[str, Any]]],
+) -> _PeakRow:
+    if not refine_filters or row.indices.size == 0:
+        return row
+    mask = np.ones(row.indices.size, dtype=bool)
+    for st, p in refine_filters:
+        if st == "latency_window":
+            lo_s = int(round(float(p.get("min_latency_ms", 0.0)) * fs_hz / 1000.0))
+            hi_ms = float(p.get("max_latency_ms", 0.0))
+            hi_s = int(round(hi_ms * fs_hz / 1000.0)) if hi_ms > 0 else trace.size
+            mask &= (row.indices >= lo_s) & (row.indices <= hi_s)
+        elif st == "snr_gate":
+            min_snr = float(p.get("min_snr", 3.0))
+            pol = str(p.get("polarity", "both")).lower()
+            sigma = max(1e-12, float(row.sigma))
+            vals = trace[row.indices] - float(row.median)
+            if pol == "positive":
+                mask &= vals > 0
+            elif pol == "negative":
+                mask &= vals < 0
+            mask &= (np.abs(vals) / sigma) >= min_snr
+        elif st == "template_match":
+            src = str(p.get("template_source", "auto"))
+            if src != "auto":
+                min_corr = float(p.get("corr_threshold", 0.35))
+                width_ms = float(p.get("template_width_ms", 2.0))
+                tpl = _synthetic_template(src, fs_hz, width_ms)
+                for k in np.where(mask)[0]:
+                    if _snippet_corr(trace, int(row.indices[k]), tpl) < min_corr:
+                        mask[k] = False
+        if not np.any(mask):
+            break
+    if np.all(mask):
+        return row
+    return _PeakRow(
+        indices=row.indices[mask],
+        scores=row.scores[mask],
+        amplitudes=row.amplitudes[mask],
+        sigma=row.sigma,
+        median=row.median,
+    )
+
+
 def detect_candidates(
     erp_by_channel: Dict[str, np.ndarray],
     sampling_rate_hz: float,
@@ -2349,6 +2568,9 @@ def detect_candidates(
     peak_finder: Optional[Callable[..., Any]] = None,
     waveform_units: Any = None,
     stim_times_s: Optional[Sequence[float]] = None,
+    algorithm_library: Optional[Mapping[str, Any]] = None,
+    channel_groups: Optional[Mapping[str, Sequence[str]]] = None,
+    active_channels: Optional[Sequence[str]] = None,
 ) -> List[CandidateProposal]:
     """Detect recurring latency bands in stimulus-locked ERP arrays.
 
@@ -2357,6 +2579,11 @@ def detect_candidates(
     ``scan_end_stim`` are ignored.  Accepted-unit suppression uses
     ``existing_units`` as ``{channel: [ {stim: sample}, ... ]}`` (a single map
     per channel is accepted as well).
+
+    When ``config.proposal_assignments`` contains enabled
+    :class:`ProposalAssignment` entries, each assignment runs its configured
+    :class:`DetectionAlgorithm` pipeline on its scoped channel(s) or channel
+    group (including duplicates), and harmonizes the resulting proposals.
 
     When ``config.proposal_items`` contains enabled :class:`ProposalDetectorItem`
     rules, each rule runs on its configured channel(s) and detector settings, and
@@ -2399,7 +2626,15 @@ def detect_candidates(
     if not all_arrays:
         return []
 
-    # Normalize proposal_items if provided
+    # Normalize proposal_assignments (composable DetectionAlgorithm pipelines)
+    raw_assignments = getattr(config, "proposal_assignments", None) or []
+    enabled_assignments: List[Tuple[int, ProposalAssignment]] = []
+    for idx, raw_a in enumerate(raw_assignments):
+        assign = ProposalAssignment.from_dict(raw_a)
+        if assign.enabled:
+            enabled_assignments.append((idx, assign))
+
+    # Normalize legacy proposal_items if provided
     raw_items = getattr(config, "proposal_items", None) or []
     enabled_items: List[Tuple[int, ProposalDetectorItem]] = []
     for idx, raw_item in enumerate(raw_items):
@@ -2410,7 +2645,208 @@ def detect_candidates(
     proposals: List[CandidateProposal] = []
     peak_rows_by_channel: Dict[str, List[_PeakRow]] = {}
 
-    if enabled_items:
+    if enabled_assignments:
+        lib: Dict[str, DetectionAlgorithm] = default_algorithm_library()
+        if algorithm_library:
+            for k, v in algorithm_library.items():
+                lib[str(k)] = DetectionAlgorithm.from_dict(v)
+
+        avail_channels = list(all_arrays.keys())
+        raw_assign_proposals: List[CandidateProposal] = []
+        use_registry_tracker = peak_finder is _registry_peak_finder
+
+        for rule_idx, assign in enabled_assignments:
+            algo = lib.get(assign.algorithm_id)
+            if algo is None:
+                continue
+            target_channels = assign.resolve_channels(
+                avail_channels,
+                active_channels=active_channels,
+                channel_groups=channel_groups,
+            )
+            if not target_channels:
+                continue
+
+            item, assign_cfg, refine_filters = _compile_algorithm_assignment(
+                algo, assign, config, target_channels
+            )
+            assign_blank = _samples_for_ms(assign_cfg.blank_ms, fs_hz)
+            assign_tol = max(
+                1, int(round(float(assign_cfg.tolerance_ms) * fs_hz / 1000.0))
+            )
+            assign_merge_tol = max(
+                1, int(round(float(assign_cfg.merge_tolerance_ms) * fs_hz / 1000.0))
+            )
+
+            tpl_wf: Optional[np.ndarray] = None
+            if item.algorithm == "template":
+                tpl_wf = generate_template_shape(
+                    item.template_shape,
+                    fs_hz,
+                    width_ms=item.template_width_ms,
+                    custom_waveform=item.params.get("template_waveform"),
+                )
+
+            # Scope arrays to the assignment's channels so single-channel or
+            # channel-group assignments remain isolated to their own channels.
+            scoped_arrays = {ch: all_arrays[ch] for ch in target_channels}
+            item_peak_rows: Dict[str, List[_PeakRow]] = {}
+            for ch in target_channels:
+                arr = scoped_arrays[ch]
+                ch_max_idx = _max_sample_index(
+                    arr.shape[1], fs_hz, assign_blank, assign_cfg
+                )
+                rows: List[_PeakRow] = []
+                for local in range(arr.shape[0]):
+                    row = _extract_peak_row_for_item(
+                        arr[local],
+                        fs_hz,
+                        item,
+                        assign_cfg,
+                        peak_finder,
+                        assign_blank,
+                        waveform_units,
+                        template_waveform=tpl_wf,
+                        max_idx=ch_max_idx,
+                    )
+                    if refine_filters:
+                        row = _apply_refine_filters_to_row(
+                            row, arr[local], fs_hz, refine_filters
+                        )
+                    rows.append(row)
+                item_peak_rows[ch] = rows
+                peak_rows_by_channel.setdefault(ch, rows)
+
+            unit_l = item.threshold_unit.lower()
+            if item.algorithm == "template":
+                score_mode = "corr"
+                min_score = float(item.threshold)
+            elif item.algorithm in ("peak_crossing", "basic") and unit_l in (
+                "mv",
+                "uv",
+                "µv",
+                "μv",
+            ):
+                score_mode = "amplitude"
+                min_score = abs(
+                    _threshold_to_signal_units(item.threshold, unit_l, waveform_units)
+                )
+            else:
+                score_mode = "snr"
+                min_score = float(item.threshold)
+
+            def _make_assign_params(
+                sigma: float,
+                _item=item,
+                _min=min_score,
+                _mode=score_mode,
+                _cfg=assign_cfg,
+            ) -> Dict[str, Any]:
+                if _item.algorithm == "template":
+                    return {
+                        "corr_threshold": float(_item.threshold),
+                        "template_shape": _item.template_shape,
+                        "template_width_ms": float(_item.template_width_ms),
+                    }
+                if _mode == "amplitude":
+                    return {
+                        "threshold": float(_min),
+                        "polarity": _item.polarity,
+                        "window_ms": max(1.0, float(_cfg.tolerance_ms) * 2.0),
+                    }
+                if _item.algorithm == "wavelet":
+                    p = dict(_item.params or {})
+                    p["threshold_sigma"] = float(_item.threshold)
+                    return p
+                p = dict(_item.params or {})
+                p.setdefault("polarity", _item.polarity)
+                p["z_thresh"] = float(_item.threshold)
+                p.setdefault("use_mad", True)
+                p.setdefault("min_distance_ms", float(_cfg.min_peak_distance_ms))
+                return p
+
+            for ch, rows in item_peak_rows.items():
+                if assign_cfg.use_tracking:
+                    ch_props = _detect_channel_tracks(
+                        ch,
+                        rows,
+                        scoped_arrays,
+                        item_peak_rows,
+                        start,
+                        fs_hz,
+                        assign_blank,
+                        assign_tol,
+                        assign_merge_tol,
+                        recency,
+                        accepted,
+                        assign_cfg,
+                        waveform_units,
+                        algorithm_name=item.tracking_algorithm(),
+                        detector_params_fn=_make_assign_params,
+                        score_filter_mode=score_mode,
+                        min_score_value=min_score,
+                        rule_item=item,
+                        rule_index=rule_idx,
+                        use_registry_tracker=use_registry_tracker,
+                    )
+                else:
+                    ch_props = _detect_channel_bands(
+                        ch,
+                        rows,
+                        scoped_arrays,
+                        item_peak_rows,
+                        start,
+                        fs_hz,
+                        assign_blank,
+                        assign_tol,
+                        assign_merge_tol,
+                        recency,
+                        accepted,
+                        assign_cfg,
+                        waveform_units,
+                        algorithm_name=item.tracking_algorithm(),
+                        detector_params_fn=_make_assign_params,
+                        score_filter_mode=score_mode,
+                        min_score_value=min_score,
+                        rule_item=item,
+                        rule_index=rule_idx,
+                    )
+                for p in ch_props:
+                    p.algorithm_id = algo.id
+                raw_assign_proposals.extend(ch_props)
+
+                if assign_cfg.use_ads_discovery and stim_times_s is not None:
+                    try:
+                        st_arr = np.asarray(stim_times_s, dtype=np.float64)
+                        ads_props = _detect_channel_ads_proposals(
+                            ch,
+                            rows,
+                            scoped_arrays[ch],
+                            st_arr,
+                            start,
+                            fs_hz,
+                            assign_tol,
+                            recency,
+                            accepted,
+                            assign_cfg,
+                        )
+                        for p in ads_props:
+                            p.algorithm_id = algo.id
+                        raw_assign_proposals.extend(ads_props)
+                    except Exception:
+                        pass
+
+        proposals = _harmonize_rule_proposals(
+            raw_assign_proposals,
+            all_arrays,
+            start,
+            fs_hz,
+            merge_tol,
+            recency,
+            accepted,
+            config,
+        )
+    elif enabled_items:
         global_scan_channels = [
             str(c).strip()
             for c in (getattr(config, "scan_channels", None) or [])

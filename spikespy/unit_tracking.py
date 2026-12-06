@@ -12,6 +12,11 @@ import numpy as np
 import quantities as pq
 
 from .dsp.detectors import SpikeDetectorRegistry
+from .dsp.pipeline import (
+    DetectionAlgorithm,
+    algorithm_tracking_settings,
+    detect_sweep_with_algorithm,
+)
 
 
 class AdaptiveTrackerState:
@@ -139,6 +144,17 @@ def tracking_params(
     return algorithm, params
 
 
+def _resolve_unit_algorithm(
+    sg: Any, detection_algorithm: Optional[DetectionAlgorithm] = None
+) -> Optional[DetectionAlgorithm]:
+    if isinstance(detection_algorithm, DetectionAlgorithm):
+        return detection_algorithm
+    resolved = getattr(sg, "_resolved_detection_algorithm", None)
+    if isinstance(resolved, DetectionAlgorithm):
+        return resolved
+    return None
+
+
 def detect_sample(
     sg: Any,
     waveform: Any,
@@ -148,10 +164,36 @@ def detect_sample(
     algorithm: Optional[str] = None,
     template_matcher: Any = None,
     multi_channel_getter=None,
+    detection_algorithm: Optional[DetectionAlgorithm] = None,
+    waveform_units: Any = None,
 ) -> Optional[int]:
     """Detect one spike sample around ``expected_sample`` for a unit."""
     if waveform is None:
         return None
+    pipeline_algo = _resolve_unit_algorithm(sg, detection_algorithm)
+    if pipeline_algo is not None:
+        sr = float(
+            sampling_rate.rescale(pq.Hz).magnitude
+            if hasattr(sampling_rate, "rescale")
+            else sampling_rate
+        )
+        tpl_wf = getattr(sg, "_mean_waveform", None)
+        try:
+            hit = detect_sweep_with_algorithm(
+                pipeline_algo,
+                waveform,
+                sr,
+                expected_idx=expected_sample,
+                template_waveform=tpl_wf,
+                template_matcher=template_matcher,
+                multi_channel_getter=multi_channel_getter,
+                param_overrides=params,
+                waveform_units=waveform_units,
+            )
+        except Exception:
+            return None
+        return None if hit is None else int(hit)
+
     algo = str(algorithm or getattr(sg, "tracking_algorithm", "basic") or "basic")
     merged = params if params is not None else tracking_params(sg)[1]
     detector = SpikeDetectorRegistry.get(algo)
@@ -218,6 +260,7 @@ def track_range(
     template_matcher: Any = None,
     multi_channel_getter=None,
     waveform_units: Any = None,
+    detection_algorithm: Optional[DetectionAlgorithm] = None,
 ) -> Dict[int, int]:
     """Fill missing spike samples between sweeps using the unit's algorithm.
 
@@ -250,11 +293,18 @@ def track_range(
     if end < start:
         return {}
 
-    algo, merged = tracking_params(
-        sg, overrides=params, waveform_units=waveform_units
-    )
-    if algorithm:
-        algo = str(algorithm)
+    pipeline_algo = _resolve_unit_algorithm(sg, detection_algorithm)
+    if pipeline_algo is not None:
+        algo = pipeline_algo.id
+        merged = algorithm_tracking_settings(pipeline_algo, param_overrides=params)
+        if params:
+            merged.update(params)
+    else:
+        algo, merged = tracking_params(
+            sg, overrides=params, waveform_units=waveform_units
+        )
+        if algorithm:
+            algo = str(algorithm)
     max_skip = max(0, int(merged.get("max_skip", 1)))
     track_limit = max(0, int(merged.get("track_limit", 0)))
     adaptive = bool(merged.get("adaptive_window", False))
@@ -318,6 +368,8 @@ def track_range(
                 algorithm=algo,
                 template_matcher=template_matcher,
                 multi_channel_getter=multi_channel_getter,
+                detection_algorithm=pipeline_algo,
+                waveform_units=waveform_units,
             )
             if hit is not None:
                 detected[stim] = hit

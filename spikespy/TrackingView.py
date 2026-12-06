@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .AlgorithmEditorDialog import AlgorithmEditorDialog
 from .basic_tracking import track_basic
 from .dsp.detectors import DetectorParamSpec, SpikeDetectorRegistry
 from .ViewerState import ViewerState
@@ -30,6 +31,7 @@ from .helpers import qsignal_throttle
 from neo import Event
 
 _CORE_PARAM_NAMES = {"window_ms", "window_size", "threshold", "max_skip", "track_limit"}
+_PIPELINE_PREFIX = "pipeline:"
 
 
 class TrackingView(QMainWindow):
@@ -56,9 +58,26 @@ class TrackingView(QMainWindow):
         layout = QFormLayout()
         self.form_layout = layout
 
+        algo_row = QHBoxLayout()
         self.qcb_algorithm = QComboBox(self)
         self.refresh_algorithms()
-        layout.addRow(self.tr("Algorithm"), self.qcb_algorithm)
+        algo_row.addWidget(self.qcb_algorithm, 1)
+        self.qbut_edit_algorithms = QPushButton("Edit…", self)
+        self.qbut_edit_algorithms.setToolTip(
+            "Create or edit reusable multi-step spike detection algorithms"
+        )
+        self.qbut_edit_algorithms.clicked.connect(self._open_algorithm_editor)
+        algo_row.addWidget(self.qbut_edit_algorithms)
+        layout.addRow(self.tr("Algorithm"), algo_row)
+
+        self.lbl_pipeline_summary = QLabel("", self)
+        self.lbl_pipeline_summary.setWordWrap(True)
+        self.lbl_pipeline_summary.setStyleSheet(
+            "color: #334155; background: #f8fafc; border: 1px solid #cbd5e1; "
+            "border-radius: 4px; padding: 3px 6px; font-size: 11px;"
+        )
+        self.lbl_pipeline_summary.setVisible(False)
+        layout.addRow(self.lbl_pipeline_summary)
 
         qsb_window_size = QDoubleSpinBox(self)
         qsb_window_size.setMinimumWidth(100)
@@ -218,8 +237,31 @@ class TrackingView(QMainWindow):
             self._state_connections.append(
                 (self.state.onOfflineModeChanged, self._update_offline_mode_ui)
             )
+        if hasattr(self.state, "onAlgorithmLibraryChanged"):
+            self.state.onAlgorithmLibraryChanged.connect(self._on_algorithm_library_changed)
+            self._state_connections.append(
+                (self.state.onAlgorithmLibraryChanged, self._on_algorithm_library_changed)
+            )
 
+        self.refresh_algorithms()
         self._update_offline_mode_ui()
+        self.sync_from_active_unit()
+
+    @Slot()
+    def _on_algorithm_library_changed(self) -> None:
+        self.refresh_algorithms()
+        self.sync_from_active_unit()
+
+    def _open_algorithm_editor(self) -> None:
+        if self.state is None:
+            return
+        cur = self.get_selected_algorithm()
+        initial_id = cur[len(_PIPELINE_PREFIX) :] if cur.startswith(_PIPELINE_PREFIX) else None
+        dlg = AlgorithmEditorDialog(
+            state=self.state, parent=self, initial_algorithm_id=initial_id
+        )
+        dlg.exec()
+        self.refresh_algorithms()
         self.sync_from_active_unit()
 
     def _update_offline_mode_ui(self, *args) -> None:
@@ -232,12 +274,20 @@ class TrackingView(QMainWindow):
             self.qcb_auto_track.setVisible(not offline)
 
     def refresh_algorithms(self) -> None:
-        """Populate algorithm combo box from SpikeDetectorRegistry."""
+        """Populate algorithm combo box from SpikeDetectorRegistry and DetectionAlgorithm library."""
         current_algo = self.get_selected_algorithm()
         with QSignalBlocker(self.qcb_algorithm):
             self.qcb_algorithm.clear()
             for plugin in SpikeDetectorRegistry.list_detectors():
                 self.qcb_algorithm.addItem(plugin.display_name, plugin.name)
+            if self.state is not None and hasattr(self.state, "list_detection_algorithms"):
+                algos = self.state.list_detection_algorithms()
+                if algos:
+                    self.qcb_algorithm.insertSeparator(self.qcb_algorithm.count())
+                    for algo in algos:
+                        self.qcb_algorithm.addItem(
+                            f"Pipeline: {algo.name}", f"{_PIPELINE_PREFIX}{algo.id}"
+                        )
             idx = self.qcb_algorithm.findData(current_algo)
             if idx >= 0:
                 self.qcb_algorithm.setCurrentIndex(idx)
@@ -254,6 +304,22 @@ class TrackingView(QMainWindow):
             self.extra_params_layout.removeRow(0)
         self.extra_param_controls.clear()
 
+        if str(algorithm).startswith(_PIPELINE_PREFIX):
+            algo_id = str(algorithm)[len(_PIPELINE_PREFIX) :]
+            algo_obj = (
+                self.state.get_detection_algorithm(algo_id)
+                if self.state is not None and hasattr(self.state, "get_detection_algorithm")
+                else None
+            )
+            if algo_obj is not None:
+                self.lbl_pipeline_summary.setText(f"Steps: {algo_obj.summary()}")
+                self.lbl_pipeline_summary.setVisible(True)
+            else:
+                self.lbl_pipeline_summary.setVisible(False)
+            self.extra_params_widget.setVisible(False)
+            return
+
+        self.lbl_pipeline_summary.setVisible(False)
         detector = SpikeDetectorRegistry.get(algorithm)
         for spec in detector.param_schema():
             if spec.name in _CORE_PARAM_NAMES:
@@ -374,7 +440,14 @@ class TrackingView(QMainWindow):
                 self.lbl_active_unit.setText(f"Unit: {name}")
                 self.lbl_unit_channel.setText(f"Channel: {ch}")
 
-                algo = getattr(sg, "tracking_algorithm", "basic") or "basic"
+                algo_id = str(getattr(sg, "algorithm_id", "") or "").strip()
+                algo = (
+                    f"{_PIPELINE_PREFIX}{algo_id}"
+                    if algo_id
+                    and self.state is not None
+                    and self.state.get_detection_algorithm(algo_id) is not None
+                    else (getattr(sg, "tracking_algorithm", "basic") or "basic")
+                )
                 idx = self.qcb_algorithm.findData(algo)
                 if idx < 0:
                     self.refresh_algorithms()
@@ -408,7 +481,13 @@ class TrackingView(QMainWindow):
         if sg is None:
             return
 
-        algo_val = self.get_selected_algorithm()
+        algo_sel = self.get_selected_algorithm()
+        if algo_sel.startswith(_PIPELINE_PREFIX):
+            pipeline_id = algo_sel[len(_PIPELINE_PREFIX) :]
+            algo_val = str(getattr(sg, "tracking_algorithm", "basic") or "basic")
+        else:
+            pipeline_id = ""
+            algo_val = algo_sel
         win_val = float(self.qsb_window_size.value())
         thresh_val = float(self.qsb_threshold.value())
         skip_val = int(self.qsb_max_skip.value())
@@ -421,6 +500,7 @@ class TrackingView(QMainWindow):
         self._updating_ui = True
         try:
             sg.tracking_algorithm = algo_val
+            sg.algorithm_id = pipeline_id
             sg.tracking_window_ms = win_val
             sg.tracking_threshold_mv = thresh_val
             sg.tracking_max_skips = skip_val
@@ -438,6 +518,7 @@ class TrackingView(QMainWindow):
 
             if hasattr(sg, "event") and hasattr(sg.event, "annotations"):
                 sg.event.annotations["tracking_algorithm"] = algo_val
+                sg.event.annotations["algorithm_id"] = pipeline_id
                 sg.event.annotations["tracking_window_ms"] = win_val
                 sg.event.annotations["tracking_threshold_mv"] = thresh_val
                 sg.event.annotations["tracking_max_skips"] = skip_val
@@ -455,7 +536,13 @@ class TrackingView(QMainWindow):
     def apply_params_to_all_units(self):
         if self.state is None or not hasattr(self.state, "spike_groups"):
             return
-        algo_val = self.get_selected_algorithm()
+        algo_sel = self.get_selected_algorithm()
+        if algo_sel.startswith(_PIPELINE_PREFIX):
+            pipeline_id = algo_sel[len(_PIPELINE_PREFIX) :]
+            algo_val = None
+        else:
+            pipeline_id = ""
+            algo_val = algo_sel
         win_val = float(self.qsb_window_size.value())
         thresh_val = float(self.qsb_threshold.value())
         skip_val = int(self.qsb_max_skip.value())
@@ -467,7 +554,9 @@ class TrackingView(QMainWindow):
         self._updating_ui = True
         try:
             for sg in self.state.spike_groups:
-                sg.tracking_algorithm = algo_val
+                if algo_val is not None:
+                    sg.tracking_algorithm = algo_val
+                sg.algorithm_id = pipeline_id
                 sg.tracking_window_ms = win_val
                 sg.tracking_threshold_mv = thresh_val
                 sg.tracking_max_skips = skip_val
@@ -478,7 +567,9 @@ class TrackingView(QMainWindow):
                 sg.tracking_params.update(extra_params)
                 sg._template_matcher = None
                 if hasattr(sg, "event") and hasattr(sg.event, "annotations"):
-                    sg.event.annotations["tracking_algorithm"] = algo_val
+                    if algo_val is not None:
+                        sg.event.annotations["tracking_algorithm"] = algo_val
+                    sg.event.annotations["algorithm_id"] = pipeline_id
                     sg.event.annotations["tracking_window_ms"] = win_val
                     sg.event.annotations["tracking_threshold_mv"] = thresh_val
                     sg.event.annotations["tracking_max_skips"] = skip_val
@@ -582,6 +673,14 @@ class TrackingView(QMainWindow):
         self.qsb_threshold.setValue(threshold)
 
     def trackUnit(self):
+        algo = self.get_selected_algorithm()
+        if algo.startswith(_PIPELINE_PREFIX) and self.state is not None:
+            unit_idx = getattr(self.state, "cur_spike_group", 0)
+            added = self.state.track_unit_range(unit_idx, only_missing=True)
+            self.lbl_status.setText(f"Tracked {len(added)} spike(s)")
+            self.sync_from_active_unit()
+            return
+
         sg = self.state.getUnitGroup()
         unit_events = sg.event.rescale(pq.s)
         last_event = unit_events.searchsorted(
@@ -591,7 +690,6 @@ class TrackingView(QMainWindow):
         starting_time = unit_events[max(last_event - 1, 0)]
         window = self.qsb_window_size.value() * pq.ms
         threshold = self.qsb_threshold.value() * pq.mV
-        algo = self.get_selected_algorithm()
         extra_params = self._read_extra_params()
 
         evt2 = track_basic(

@@ -42,6 +42,9 @@ class _CandidateScanTask(QRunnable):
                 peak_finder=snapshot.get("peak_finder"),
                 waveform_units=snapshot.get("waveform_units"),
                 stim_times_s=snapshot.get("stim_times_s"),
+                algorithm_library=snapshot.get("algorithm_library"),
+                channel_groups=snapshot.get("channel_groups"),
+                active_channels=snapshot.get("active_channels"),
             )
             error = ""
         except Exception as exc:  # noqa: BLE001 - reported to the state
@@ -116,6 +119,9 @@ class CandidateScanManager(QObject):
                     peak_finder=snapshot.get("peak_finder"),
                     waveform_units=snapshot.get("waveform_units"),
                     stim_times_s=snapshot.get("stim_times_s"),
+                    algorithm_library=snapshot.get("algorithm_library"),
+                    channel_groups=snapshot.get("channel_groups"),
+                    active_channels=snapshot.get("active_channels"),
                 )
                 error = ""
             except Exception as exc:  # noqa: BLE001 - reported to the state
