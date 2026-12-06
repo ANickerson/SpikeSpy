@@ -705,6 +705,7 @@ def _select_primary_event_signal(
         for evt in seg.events
         if not (getattr(evt, "name", "") or "").startswith("unit")
         and evt.annotations.get("type") != "unit"
+        and getattr(evt, "name", None) != "protocol"
     ]
 
     # 1. Prefer event named "env.stim" if non-empty

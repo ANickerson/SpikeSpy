@@ -140,6 +140,13 @@ def test_protocol_marker_quick_and_prompt(qtbot, cockpit_state):
     assert m2["stimno"] == 4
     assert len(cockpit_state.protocol_markers) == 2
 
+    ev_proto = next(
+        e for e in cockpit_state.segment.events if getattr(e, "name", None) == "protocol"
+    )
+    assert len(ev_proto) == 2
+    assert list(ev_proto.labels) == ["2 Hz Tetanus Start", "Marker"]
+    assert all(getattr(e, "name", None) != "log.other" for e in cockpit_state.segment.events)
+
     # Preset menu actions exist on btn_add_marker
     menu_labels = [a.text() for a in mdi.btn_add_marker.menu().actions() if not a.isSeparator()]
     assert "Baseline Start" in menu_labels

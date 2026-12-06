@@ -175,11 +175,11 @@ def test_multitrace_protocol_markers_add_update_and_clear(qtbot):
         app.processEvents()
         assert len(view.protocol_marker_items) > 0
 
-        # Removing all protocol markers (and backing log.other event) clears all rendered overlay items
+        # Removing all protocol markers (and backing protocol event) clears all rendered overlay items
         state.protocol_markers.clear()
         if state.segment is not None:
             state.segment.events[:] = [
-                e for e in state.segment.events if getattr(e, "name", None) != "log.other"
+                e for e in state.segment.events if getattr(e, "name", None) != "protocol"
             ]
         state.onProtocolMarkersChanged.emit()
         app.processEvents()

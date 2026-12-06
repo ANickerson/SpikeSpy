@@ -765,6 +765,8 @@ class ViewerState(QObject):
             return idx
         return -1
 
+    PROTOCOL_EVENT_NAME = "protocol"
+
     @staticmethod
     def _default_visual_settings() -> Dict[str, Any]:
         return {
@@ -1636,7 +1638,7 @@ class ViewerState(QObject):
         timestamp_s: Optional[float] = None,
         category: str = "protocol",
     ) -> Dict[str, Any]:
-        """Record a protocol marker at ``stimno`` / ``timestamp_s`` and sync ``log.other``."""
+        """Record a protocol marker at ``stimno`` / ``timestamp_s`` and sync the ``protocol`` event channel."""
         if stimno is None:
             stimno = int(getattr(self, "stimno", 0) or 0)
         else:
@@ -1668,36 +1670,57 @@ class ViewerState(QObject):
         if self.segment is not None:
             existing_idx = None
             for i, ev in enumerate(self.segment.events):
-                if getattr(ev, "name", None) == "log.other":
+                if getattr(ev, "name", None) == self.PROTOCOL_EVENT_NAME:
                     existing_idx = i
                     break
             if existing_idx is not None:
-                ev_other = self.segment.events[existing_idx]
+                ev_proto = self.segment.events[existing_idx]
                 old_times = (
-                    np.asarray(ev_other.rescale(pq.s).magnitude, dtype=np.float64).ravel()
-                    if hasattr(ev_other, "rescale")
-                    else np.asarray(ev_other, dtype=np.float64).ravel()
+                    np.asarray(ev_proto.rescale(pq.s).magnitude, dtype=np.float64).ravel()
+                    if hasattr(ev_proto, "rescale")
+                    else np.asarray(ev_proto, dtype=np.float64).ravel()
                 )
-                old_msgs = list(
-                    (getattr(ev_other, "array_annotations", None) or {}).get(
-                        "message", [""] * len(old_times)
-                    )
-                )
+                n_old = len(old_times)
+                old_ann = getattr(ev_proto, "array_annotations", None) or {}
+                raw_labels = getattr(ev_proto, "labels", None)
+                if raw_labels is not None and len(raw_labels) == n_old:
+                    old_labels = [str(x) for x in raw_labels]
+                else:
+                    old_labels = None
+                if "message" in old_ann and len(old_ann["message"]) == n_old:
+                    old_msgs = [str(m) for m in old_ann["message"]]
+                elif old_labels is not None:
+                    old_msgs = list(old_labels)
+                else:
+                    old_msgs = [""] * n_old
+                if old_labels is None:
+                    old_labels = list(old_msgs)
+                if "category" in old_ann and len(old_ann["category"]) == n_old:
+                    old_cats = [str(c) for c in old_ann["category"]]
+                else:
+                    old_cats = ["protocol"] * n_old
                 new_times = np.append(old_times, float(timestamp_s)) * pq.s
-                new_msgs = np.array([str(m) for m in old_msgs] + [str(label)])
+                new_labels = np.array(old_labels + [str(label)], dtype=str)
+                new_msgs = np.array(old_msgs + [str(label)], dtype=str)
+                new_cats = np.array(old_cats + [str(category)], dtype=str)
                 updated_ev = neo.Event(
                     new_times,
-                    name="log.other",
+                    labels=new_labels,
+                    name=self.PROTOCOL_EVENT_NAME,
                     units=pq.s,
-                    array_annotations={"message": new_msgs},
+                    array_annotations={"message": new_msgs, "category": new_cats},
                 )
                 self.segment.events[existing_idx] = updated_ev
             else:
                 new_ev = neo.Event(
                     np.array([float(timestamp_s)], dtype=np.float64) * pq.s,
-                    name="log.other",
+                    labels=np.array([str(label)], dtype=str),
+                    name=self.PROTOCOL_EVENT_NAME,
                     units=pq.s,
-                    array_annotations={"message": np.array([str(label)])},
+                    array_annotations={
+                        "message": np.array([str(label)], dtype=str),
+                        "category": np.array([str(category)], dtype=str),
+                    },
                 )
                 self.segment.events.append(new_ev)
 
@@ -1708,23 +1731,31 @@ class ViewerState(QObject):
         return dict(marker)
 
     def get_protocol_markers(self) -> List[Dict[str, Any]]:
-        """Return protocol markers, populating from ``segment`` ``log.other`` if empty."""
+        """Return protocol markers, populating from the segment's ``protocol`` event channel if empty."""
         if not self.protocol_markers and self.segment is not None:
-            ev_other = next(
-                (e for e in getattr(self.segment, "events", []) if getattr(e, "name", None) == "log.other"),
+            ev_proto = next(
+                (
+                    e
+                    for e in getattr(self.segment, "events", [])
+                    if getattr(e, "name", None) == self.PROTOCOL_EVENT_NAME
+                ),
                 None,
             )
-            if ev_other is not None and len(ev_other) > 0:
+            if ev_proto is not None and len(ev_proto) > 0:
                 times = (
-                    np.asarray(ev_other.rescale(pq.s).magnitude, dtype=np.float64).ravel()
-                    if hasattr(ev_other, "rescale")
-                    else np.asarray(ev_other, dtype=np.float64).ravel()
+                    np.asarray(ev_proto.rescale(pq.s).magnitude, dtype=np.float64).ravel()
+                    if hasattr(ev_proto, "rescale")
+                    else np.asarray(ev_proto, dtype=np.float64).ravel()
                 )
-                msgs = list(
-                    (getattr(ev_other, "array_annotations", None) or {}).get(
-                        "message", [""] * len(times)
-                    )
+                ann = getattr(ev_proto, "array_annotations", None) or {}
+                raw_labels = getattr(ev_proto, "labels", None)
+                labels = (
+                    [str(x) for x in raw_labels]
+                    if raw_labels is not None and len(raw_labels) == len(times)
+                    else []
                 )
+                msgs = list(ann.get("message", [""] * len(times)))
+                cats = list(ann.get("category", ["protocol"] * len(times)))
                 stim_times = None
                 if self.event_signal is not None and len(self.event_signal) > 0:
                     stim_times = (
@@ -1733,7 +1764,10 @@ class ViewerState(QObject):
                         else np.asarray(self.event_signal, dtype=np.float64).ravel()
                     )
                 for idx, t in enumerate(times):
-                    msg = str(msgs[idx]) if idx < len(msgs) else ""
+                    lbl = labels[idx] if idx < len(labels) and labels[idx] else (
+                        str(msgs[idx]) if idx < len(msgs) else ""
+                    )
+                    cat = str(cats[idx]) if idx < len(cats) and str(cats[idx]) else "protocol"
                     if stim_times is not None and len(stim_times) > 0:
                         sw = int(np.clip(np.searchsorted(stim_times, t, side="right") - 1, 0, len(stim_times) - 1))
                     else:
@@ -1742,8 +1776,8 @@ class ViewerState(QObject):
                         {
                             "stimno": sw,
                             "timestamp_s": float(t),
-                            "label": msg,
-                            "category": "protocol",
+                            "label": lbl,
+                            "category": cat,
                         }
                     )
         return [dict(m) for m in self.protocol_markers]
@@ -2954,6 +2988,7 @@ class ViewerState(QObject):
         self._loaded_file_type = type
         self.title = fname
         self.segment = data
+        self.protocol_markers = []
         self.cur_spike_group = 0
         self.event_signal = event_signal
         self.analog_signal = analog_signal
@@ -4969,6 +5004,8 @@ class ViewerState(QObject):
         self._get_erp.cache_clear()
         self._peaks = None
         if segment is not None:
+            if segment is not self.segment:
+                self.protocol_markers = []
             self.segment = segment
         if self.segment is not None:
             self.merge_algorithms_from_segment(self.segment)
@@ -5270,6 +5307,7 @@ class ViewerState(QObject):
         self.live_telemetry = {}
         self.clear_live_checkpoint()
         self.segment = None
+        self.protocol_markers = []
         self.clear_candidates(emit=False)
         self.analog_signal = None
         self.event_signal = None
@@ -5338,6 +5376,7 @@ class ViewerState(QObject):
 
         self._release_live_disk_cache()
         self.segment = neo.Segment(name="OpenEphys Live")
+        self.protocol_markers = []
         self.clear_candidates(emit=False)
         self._live_channel_signals = {}
         self._live_aux_erp_buffers = {}

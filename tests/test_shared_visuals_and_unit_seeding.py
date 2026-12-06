@@ -237,7 +237,7 @@ def test_shared_visual_settings_and_container_visual_settings():
     assert c_received[0]["x_range"] == (0.0, 50.0)
 
 
-def test_protocol_markers_and_log_other_sync():
+def test_protocol_markers_and_protocol_event_sync(tmp_path):
     state = _make_multichannel_state(n_sweeps=5)
     state.stimno = 2
 
@@ -266,16 +266,37 @@ def test_protocol_markers_and_log_other_sync():
     assert markers[0]["label"] == "Capsaicin applied"
     assert markers[1]["label"] == "Washout"
 
-    ev_other = next(e for e in state.segment.events if e.name == "log.other")
-    assert len(ev_other) == 2
-    assert list(ev_other.array_annotations["message"]) == ["Capsaicin applied", "Washout"]
+    ev_proto = next(e for e in state.segment.events if e.name == "protocol")
+    assert all(e.name != "log.other" for e in state.segment.events)
+    assert len(ev_proto) == 2
+    assert list(ev_proto.labels) == ["Capsaicin applied", "Washout"]
+    assert list(ev_proto.array_annotations["message"]) == ["Capsaicin applied", "Washout"]
+    assert list(ev_proto.array_annotations["category"]) == ["protocol", "intervention"]
 
-    # New ViewerState sharing the segment populates protocol_markers lazily from log.other
+    # New ViewerState sharing the segment populates protocol_markers lazily from the 'protocol' event
     state2 = ViewerState(segment=state.segment)
     state2.event_signal = state.event_signal
     loaded_markers = state2.get_protocol_markers()
     assert len(loaded_markers) == 2
     assert loaded_markers[0]["label"] == "Capsaicin applied"
     assert loaded_markers[0]["stimno"] == 2
+    assert loaded_markers[0]["category"] == "protocol"
     assert loaded_markers[1]["label"] == "Washout"
     assert loaded_markers[1]["stimno"] == 4
+    assert loaded_markers[1]["category"] == "intervention"
+
+    # NIX .h5 round-trip preserves the 'protocol' event channel and reloads markers cleanly
+    from spikespy.io_manager import load_file, save_file
+
+    h5_path = tmp_path / "protocol_roundtrip.h5"
+    save_file(str(h5_path), state.spike_groups, state.segment)
+    seg_loaded, _sig, ev_stim, _sgs = load_file(str(h5_path))
+    assert any(getattr(e, "name", None) == "protocol" for e in seg_loaded.events)
+    state3 = ViewerState(segment=seg_loaded)
+    state3.event_signal = ev_stim
+    reloaded = state3.get_protocol_markers()
+    assert len(reloaded) == 2
+    assert [m["label"] for m in reloaded] == ["Capsaicin applied", "Washout"]
+    assert [m["category"] for m in reloaded] == ["protocol", "intervention"]
+    assert [m["stimno"] for m in reloaded] == [2, 4]
+
