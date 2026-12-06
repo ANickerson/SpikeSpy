@@ -742,3 +742,248 @@ def test_duplicate_bursty_and_clock_reset_ttl_timestamps_mid_stream(qtbot):
 
     assert not errors, f"Slot exceptions on duplicate/clock-reset TTL timestamps: {errors}"
 
+
+def test_zmq_disconnect_malformed_frames_and_reconnect(qtbot):
+    """Stream worker survives malformed ZMQ frames, server disconnect, and mid-stream reconnect without hanging."""
+    import time
+    from spikespy.open_ephys_addin import OpenEphysLiveView
+    from tests.mock_open_ephys_server import MockOpenEphysServer
+
+    data_port, event_port, http_port = 5626, 5627, 37545
+    server1 = MockOpenEphysServer(
+        host="127.0.0.1",
+        data_port=data_port,
+        event_port=event_port,
+        http_port=http_port,
+        n_channels=2,
+        sample_rate=10000.0,
+        stim_freq_hz=10.0,
+    )
+    server1.start()
+
+    state = ViewerState()
+    live_view = OpenEphysLiveView(state=state)
+    qtbot.addWidget(live_view)
+    live_view.spin_data_port.setValue(data_port)
+    live_view.spin_event_port.setValue(event_port)
+    live_view.spin_http_port.setValue(http_port)
+
+    server2 = None
+    try:
+        with capture_qt_slot_exceptions() as errors:
+            live_view.start_stream()
+            qtbot.waitUntil(lambda: state.get_erp() is not None and len(state.get_erp()) >= 3, timeout=8000)
+            sweeps_before_drop = len(state.get_erp())
+
+            # Inject malformed/truncated frames directly onto the ZMQ data PUB socket
+            if getattr(server1, "_data_sock", None) is not None:
+                try:
+                    server1._data_sock.send_multipart([b"GARBAGE_TOPIC", b"{not valid json"])
+                    server1._data_sock.send_multipart([b"DATA"])
+                except Exception:
+                    pass
+
+            # Simulate sudden Open Ephys crash / disconnect
+            server1.stop()
+            time.sleep(0.25)
+            QApplication.instance().processEvents()
+
+            # Restart server on the same ports (simulating Open Ephys restart / reconnect)
+            server2 = MockOpenEphysServer(
+                host="127.0.0.1",
+                data_port=data_port,
+                event_port=event_port,
+                http_port=http_port,
+                n_channels=2,
+                sample_rate=10000.0,
+                stim_freq_hz=10.0,
+            )
+            server2.start()
+
+            # Worker should recover and continue appending sweeps
+            qtbot.waitUntil(
+                lambda: state.get_erp() is not None and len(state.get_erp()) > sweeps_before_drop + 2,
+                timeout=8000,
+            )
+
+            # Stopping stream must shut down worker thread cleanly without hanging
+            live_view.stop_stream()
+            QApplication.instance().processEvents()
+            assert live_view.worker is None or not live_view.worker.isRunning()
+
+        assert not errors, f"Slot exceptions during ZMQ disconnect/reconnect: {errors}"
+    finally:
+        try:
+            live_view.stop_stream()
+        except Exception:
+            pass
+        server1.stop()
+        if server2 is not None:
+            server2.stop()
+
+
+def test_undo_during_active_live_streaming(qtbot):
+    """Undoing a spike edit or unit deletion mid-stream must restore the unit without losing live sweeps."""
+    app = QApplication.instance()
+    state = ViewerState()
+    state.start_live_session(
+        sampling_rate=10000.0,
+        window_size_ms=50.0,
+        units=pq.uV,
+        channel_name="CH0",
+        aux_channels=["CH1"],
+    )
+
+    tbl = SpikeGroupTableView(state=state)
+    info = ActiveUnitInfoView(state=state)
+    st = SingleTracePGView(state=state)
+    for v in (tbl, info, st):
+        qtbot.addWidget(v)
+        v.show()
+
+    with capture_qt_slot_exceptions() as errors:
+        for i in range(6):
+            state.append_sweep(i * 0.1, _make_live_sweep(i, n_channels=2), spike_latencies_s={0: 0.012})
+        app.processEvents()
+        assert len(state.spike_groups) == 1
+        assert len(state.spike_groups[0].event) == 6
+
+        # Edit a spike latency on sweep 2 (records undo entry)
+        orig_latency = float(state.spike_groups[0].event[2].rescale(pq.s).magnitude)
+        state.setUnit(220, stimno=2, unit_idx=0)
+        app.processEvents()
+
+        # Continue streaming 4 more sweeps BEFORE hitting undo
+        for i in range(6, 10):
+            state.append_sweep(i * 0.1, _make_live_sweep(i, n_channels=2), spike_latencies_s={0: 0.012})
+        app.processEvents()
+        assert len(state.get_erp()) == 10
+
+        # Trigger undo -> live buffer must still have all 10 sweeps, and no crash
+        state.undo()
+        app.processEvents()
+        assert len(state.get_erp()) == 10
+        assert len(state.spike_groups) == 1
+        # Sweep 2 spike should be restored to original latency
+        restored_times = state.spike_groups[0].event.rescale(pq.s).magnitude
+        assert np.any(np.isclose(restored_times, orig_latency, atol=1e-3))
+
+        # Stream 2 more sweeps after undo to verify pipeline remains healthy
+        for i in range(10, 12):
+            state.append_sweep(i * 0.1, _make_live_sweep(i, n_channels=2), spike_latencies_s={0: 0.012})
+        app.processEvents()
+        assert len(state.get_erp()) == 12
+
+        state.stop_live_session()
+
+    assert not errors, f"Slot exceptions during live undo: {errors}"
+
+
+def test_live_disk_cache_spillover_scrub_save_and_cleanup(qtbot, tmp_path):
+    """Disk-backed live buffers scrub cleanly, save/reload via NIX, and delete temp cache files on clear."""
+    from pathlib import Path
+    from spikespy.io_manager import load_file, save_state_to_nix
+
+    app = QApplication.instance()
+    state = ViewerState()
+    state.live_disk_cache = True
+    state.start_live_session(
+        sampling_rate=10000.0,
+        window_size_ms=50.0,
+        units=pq.uV,
+        channel_name="CH0",
+        aux_channels=["CH1"],
+    )
+
+    st = SingleTracePGView(state=state)
+    qtbot.addWidget(st)
+    st.show()
+
+    with capture_qt_slot_exceptions() as errors:
+        # Stream 40 sweeps with distinct amplitudes
+        for i in range(40):
+            state.append_sweep(i * 0.05, _make_live_sweep(i, n_channels=2), spike_latencies_s={0: 0.012})
+        app.processEvents()
+        assert len(state.get_erp()) == 40
+
+        # Collect any disk-backed cache file paths currently owned by the live buffers
+        cache_paths = []
+        for buf in getattr(state, "_live_erp_buffers", {}).values():
+            p = getattr(buf, "_backing_path", None) or getattr(buf, "_mmap_path", None)
+            if p is not None:
+                cache_paths.append(Path(p))
+
+        # Scrub back to sweep 0 and switch channels while disk-backed
+        state.set_follow_live(False)
+        state.setStimNo(0)
+        app.processEvents()
+        qtbot.waitUntil(
+            lambda: st.trace_curve.getData()[1] is not None
+            and 5.0 < float(np.max(st.trace_curve.getData()[1])) < 15.0,
+            timeout=4000,
+        )
+        state.set_active_channel("CH1")
+        app.processEvents()
+        qtbot.waitUntil(
+            lambda: st.trace_curve.getData()[1] is not None
+            and float(np.min(st.trace_curve.getData()[1])) < -10.0,
+            timeout=4000,
+        )
+
+        # Stop, save to NIX, and verify reload preserves all 40 sweeps
+        state.stop_live_session()
+        nix_path = tmp_path / "disk_cache_session.h5"
+        save_state_to_nix(str(nix_path), state.spike_groups, data=state.segment)
+        assert nix_path.exists()
+        loaded_seg, _, loaded_evt, loaded_sgs = load_file(str(nix_path), "h5")
+        assert loaded_seg is not None
+        assert len(loaded_evt) == 40
+        assert len(loaded_sgs) >= 1
+
+        # Clear live session -> temp disk-cache files must be removed
+        state.clear_live_session()
+        app.processEvents()
+        for p in cache_paths:
+            assert not p.exists(), f"Leaked disk-cache file after clear_live_session: {p}"
+
+    assert not errors, f"Slot exceptions during disk-cache spillover/cleanup: {errors}"
+
+
+def test_mdi_close_event_during_active_live_stream(qtbot):
+    """Closing MdiView while live streaming and auto-scan are active shuts down cleanly with zero slot exceptions."""
+    app = QApplication.instance()
+    state = ViewerState()
+    mdi = MdiView(state=state, check_updates=False)
+    mdi.show()
+    app.processEvents()
+
+    with capture_qt_slot_exceptions() as errors:
+        mdi.apply_default_layout("Live Search Layout (Electrode Hunting)")
+        app.processEvents()
+
+        state.start_live_session(
+            sampling_rate=10000.0,
+            window_size_ms=50.0,
+            units=pq.uV,
+            channel_name="CH0",
+            aux_channels=["CH1", "CH2"],
+        )
+        for i in range(8):
+            state.append_sweep(i * 0.1, _make_live_sweep(i), spike_latencies_s={0: 0.012})
+        app.processEvents()
+
+        # Close the entire main window while streaming is still active!
+        mdi.close()
+        app.processEvents()
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
+        gc.collect()
+
+        # Clean up state after window close; emitting stop must not crash any lingering slot
+        state.set_auto_scan_live(False)
+        state.stop_live_session()
+        app.processEvents()
+
+    assert not errors, f"Slot exceptions during MdiView.closeEvent mid-stream: {errors}"
+
+

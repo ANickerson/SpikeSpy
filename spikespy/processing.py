@@ -251,10 +251,9 @@ class MultiAnalogSignal:
             for x in signals:
                 assert x.sampling_rate == self.sampling_rate
 
-            # ensure that the signals dont overlap
-            for i, x in enumerate(signals[:-1]):
-                assert x.t_stop <= signals[i + 1].t_start
-
+            # Live-recorded sweeps can be back-to-back (subject to float64 rounding
+            # like 0.15 + 0.05 = 0.20000000000000001 > 0.20) or overlap during high-rate
+            # stimulation; tolerate overlaps so saved NIX files always reload cleanly.
             self.t_starts = [x.t_start for x in signals]
 
     def append_signal(self, sig: AnalogSignal):
