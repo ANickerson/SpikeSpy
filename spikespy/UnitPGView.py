@@ -12,11 +12,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QApplication,
     QToolBar,
+    QPushButton,
+    QSplitter,
 )
 import pyqtgraph as pg
 
 from .ViewerState import ViewerState
 from .ChannelGroupBar import ChannelGroupBar
+from .UnitCurationView import UnitCurationView
 from .helpers import qsignal_throttle, quiet_fail, run_adaptive_render, notify_view_selected
 from .live_orchestrator import LiveFrameConsumerMixin
 from .viewer_worker import get_task_manager, TaskType, TaskPriority
@@ -56,6 +59,9 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.all_snippets_curve = pg.PlotDataItem(pen=pg.mkPen(color=(160, 160, 160, 80), width=1), connect="finite")
         self.mean_curve = pg.PlotDataItem(pen=pg.mkPen("black", width=2, style=Qt.DashLine))
         self.selected_curve = pg.PlotDataItem(pen=pg.mkPen("purple", width=2.5))
+        self.suggested_curve = pg.PlotDataItem(
+            pen=pg.mkPen(color="#16a34a", width=2.5, style=Qt.DashLine)
+        )
         self.zero_line = pg.InfiniteLine(pos=0, angle=90, pen=pg.mkPen("black", width=1, style=Qt.DashLine))
 
         # Independent channel group and unit binding toolbar (hidden by default; controlled via ViewSettingsPanel or container)
@@ -144,11 +150,16 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             if p is not None and hasattr(p, "setWindowTitle"):
                 p.setWindowTitle(f"UnitView (PyQtGraph) {summary}")
         self.update_all()
+        if hasattr(self, "curation_view") and self.curation_view is not None:
+            self.curation_view.refresh()
 
     def _init_ui(self):
         central = QWidget(self)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.splitter = QSplitter(Qt.Vertical, central)
 
         self.glw = pg.GraphicsLayoutWidget()
         self.glw.setBackground("w")
@@ -162,10 +173,46 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.main_plot.addItem(self.zero_line)
         self.main_plot.addItem(self.mean_curve)
         self.main_plot.addItem(self.selected_curve)
+        self.main_plot.addItem(self.suggested_curve)
 
         self.main_plot.scene().sigMouseClicked.connect(self._on_click)
+        self.splitter.addWidget(self.glw)
 
-        layout.addWidget(self.glw)
+        # Collapsible embedded curation drawer
+        self._curation_container = QWidget(self.splitter)
+        cur_layout = QVBoxLayout(self._curation_container)
+        cur_layout.setContentsMargins(4, 2, 4, 4)
+        cur_layout.setSpacing(2)
+
+        self._curation_badge_text = ""
+        self.btn_toggle_curation = QPushButton("▸ Curation Queue", self._curation_container)
+        self.btn_toggle_curation.setCheckable(True)
+        self.btn_toggle_curation.setChecked(False)
+        self.btn_toggle_curation.setStyleSheet(
+            "QPushButton { text-align: left; font-weight: 600; color: #1e293b; "
+            "background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 3px; "
+            "padding: 3px 8px; font-size: 11px; } "
+            "QPushButton:hover { background: #e2e8f0; }"
+        )
+        self.btn_toggle_curation.toggled.connect(self._on_curation_toggled)
+        cur_layout.addWidget(self.btn_toggle_curation)
+
+        self.curation_view = UnitCurationView(
+            parent=self._curation_container,
+            state=None,
+            unit_idx_provider=self.get_target_unit_idx,
+        )
+        self.curation_view.setVisible(False)
+        self.curation_view.selectedItemChanged.connect(self._on_curation_item_selected)
+        self.curation_view.reportUpdated.connect(self._on_curation_report_updated)
+        cur_layout.addWidget(self.curation_view, 1)
+
+        self.splitter.addWidget(self._curation_container)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.splitter.setSizes([360, 28])
+
+        layout.addWidget(self.splitter)
         self.setCentralWidget(central)
 
         self.nav_toolbar = QToolBar("Navigation", self)
@@ -178,6 +225,8 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
         self.state = state
         if hasattr(self, "channel_bar") and self.channel_bar is not None:
             self.channel_bar.setState(state)
+        if hasattr(self, "curation_view") and self.curation_view is not None:
+            self.curation_view.setState(state)
         if self.state is None:
             self._disconnect_nav_state()
             return
@@ -523,8 +572,125 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             if 0 <= closest_line < len(self.state.event_signal):
                 self.state.setStimNo(closest_line)
 
+    # ------------------------------------------------------------------
+    # Embedded Curation Drawer & Suggested Waveform Overlay
+    # ------------------------------------------------------------------
+    def is_curation_expanded(self) -> bool:
+        return bool(
+            hasattr(self, "btn_toggle_curation")
+            and self.btn_toggle_curation.isChecked()
+        )
+
+    def set_curation_expanded(self, expanded: bool) -> None:
+        if hasattr(self, "btn_toggle_curation"):
+            self.btn_toggle_curation.setChecked(bool(expanded))
+
+    def _update_curation_toggle_label(self) -> None:
+        arrow = "▾" if self.is_curation_expanded() else "▸"
+        suffix = f" — {self._curation_badge_text}" if self._curation_badge_text else ""
+        self.btn_toggle_curation.setText(f"{arrow} Curation Queue{suffix}")
+
+    def _on_curation_toggled(self, checked: bool) -> None:
+        self.curation_view.setVisible(bool(checked))
+        self._update_curation_toggle_label()
+        if checked:
+            total = max(self.height(), 420)
+            self.splitter.setSizes([int(total * 0.52), int(total * 0.48)])
+            self.curation_view.refresh()
+            self._on_curation_item_selected(self.curation_view.selected_item())
+        else:
+            self.splitter.setSizes([max(self.height() - 28, 120), 28])
+            self.suggested_curve.clear()
+            self.suggested_curve.setVisible(False)
+
+    def _on_curation_report_updated(self, report) -> None:
+        if report is None:
+            self._curation_badge_text = ""
+        else:
+            n_inc = len(getattr(report, "inconsistent_spikes", []) or [])
+            n_mis = len(getattr(report, "missed_spikes", []) or [])
+            if n_inc == 0 and n_mis == 0:
+                self._curation_badge_text = "All clean"
+            else:
+                self._curation_badge_text = f"{n_inc} outliers · {n_mis} missed"
+        self._update_curation_toggle_label()
+
+    def _on_curation_item_selected(self, item) -> None:
+        if (
+            item is None
+            or not self.is_curation_expanded()
+            or getattr(item, "suggested_sample", None) is None
+            or self.state is None
+        ):
+            self.suggested_curve.clear()
+            self.suggested_curve.setVisible(False)
+            return
+
+        unit_idx = self.get_target_unit_idx()
+        groups = getattr(self.state, "spike_groups", None) or []
+        if not (0 <= unit_idx < len(groups)):
+            self.suggested_curve.clear()
+            self.suggested_curve.setVisible(False)
+            return
+
+        sg = groups[unit_idx]
+        ch = (
+            getattr(sg, "tracking_channel", "")
+            or getattr(sg, "channel", "")
+            or (
+                getattr(self.state.analog_signal, "name", "")
+                if self.state.analog_signal is not None
+                else ""
+            )
+        )
+        erp = self.state.get_channel_erp(ch) if ch else self.state.get_erp()
+        if erp is None:
+            erp = self.state.get_erp()
+        if erp is None or erp.ndim != 2:
+            self.suggested_curve.clear()
+            self.suggested_curve.setVisible(False)
+            return
+
+        stim = int(item.stim_idx)
+        sample = int(item.suggested_sample)
+        half_w = int(self.w) if int(self.w) > 0 else 40
+        if not (0 <= stim < erp.shape[0]):
+            self.suggested_curve.clear()
+            self.suggested_curve.setVisible(False)
+            return
+
+        lo = max(0, sample - half_w)
+        hi = min(erp.shape[1], sample + half_w + 1)
+        if hi <= lo:
+            self.suggested_curve.clear()
+            self.suggested_curve.setVisible(False)
+            return
+
+        x_rel = np.arange(lo - sample, hi - sample, dtype=float)
+        y_snip = np.asarray(erp[stim, lo:hi], dtype=float)
+        self.suggested_curve.setData(x_rel, y_snip)
+        self.suggested_curve.setVisible(True)
+
+    def get_settings(self) -> Dict[str, Any]:
+        return {
+            "curation_expanded": self.is_curation_expanded(),
+            "curation": self.curation_view.get_settings()
+            if hasattr(self, "curation_view") and self.curation_view is not None
+            else {},
+        }
+
+    def set_settings(self, settings: Dict[str, Any]) -> None:
+        if not isinstance(settings, dict):
+            return
+        if "curation" in settings and hasattr(self, "curation_view"):
+            self.curation_view.set_settings(settings["curation"])
+        if "curation_expanded" in settings:
+            self.set_curation_expanded(bool(settings["curation_expanded"]))
+
     def closeEvent(self, event):
         self.unset_connections()
+        if hasattr(self, "curation_view") and self.curation_view is not None:
+            self.curation_view.setState(None)
         # Unregister from task manager
         if hasattr(self, "_task_manager"):
             self._task_manager.unregister_viewer(self._viewer_id)

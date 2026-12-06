@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import quantities as pq
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -38,13 +38,18 @@ class UnitCurationView(QWidget):
        with one-click Accept or bulk Accept High-Confidence.
     """
 
+    selectedItemChanged = Signal(object)
+    reportUpdated = Signal(object)
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
         state: Optional[ViewerState] = None,
+        unit_idx_provider: Optional[Callable[[], int]] = None,
     ) -> None:
         super().__init__(parent)
         self.state: Optional[ViewerState] = None
+        self._unit_idx_provider = unit_idx_provider
         self._state_connections: List[Tuple[Any, Any]] = []
         self._report: Optional[UnitCurationReport] = None
         self._displayed_items: List[CurationItem] = []
@@ -272,7 +277,13 @@ class UnitCurationView(QWidget):
     def _active_unit_index(self) -> int:
         if self.state is None:
             return -1
-        idx = int(getattr(self.state, "cur_spike_group", -1))
+        if self._unit_idx_provider is not None:
+            try:
+                idx = int(self._unit_idx_provider())
+            except Exception:
+                idx = int(getattr(self.state, "cur_spike_group", -1))
+        else:
+            idx = int(getattr(self.state, "cur_spike_group", -1))
         groups = getattr(self.state, "spike_groups", None) or []
         if 0 <= idx < len(groups):
             return idx
@@ -383,6 +394,7 @@ class UnitCurationView(QWidget):
             f"{len(report.missed_spikes)} likely missed"
         )
         self._apply_filter_to_table()
+        self.reportUpdated.emit(report)
         return report
 
     def _apply_filter_to_table(self) -> None:
@@ -390,6 +402,7 @@ class UnitCurationView(QWidget):
             self._displayed_items = []
             self._populate_table([])
             self._update_action_buttons()
+            self.selectedItemChanged.emit(None)
             return
 
         mode = str(self.combo_filter.currentData() or "all")
@@ -406,6 +419,7 @@ class UnitCurationView(QWidget):
         self._displayed_items = items
         self._populate_table(items)
         self._update_action_buttons()
+        self.selectedItemChanged.emit(self.selected_item())
 
     def _populate_table(self, items: List[CurationItem]) -> None:
         prev_key = self.selected_item().key if self.selected_item() is not None else None
@@ -491,10 +505,12 @@ class UnitCurationView(QWidget):
             return
         self._jump_to_row(current_row)
         self._update_action_buttons()
+        self.selectedItemChanged.emit(self.selected_item())
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         self._jump_to_row(row)
         self._update_action_buttons()
+        self.selectedItemChanged.emit(self.selected_item())
 
     def _jump_to_row(self, row: int) -> None:
         if self.state is None or not (0 <= row < len(self._displayed_items)):
@@ -575,7 +591,7 @@ class UnitCurationView(QWidget):
         return True
 
     def accept_high_confidence_gaps(self, min_confidence: float = 0.70) -> int:
-        """Bulk-insert all missed spikes with score >= min_confidence."""
+        """Bulk-insert all missed spikes with score >= min_confidence as a single Undo step."""
         unit_idx = self._active_unit_index()
         if self._report is None or unit_idx < 0 or self.state is None:
             return 0
@@ -586,11 +602,34 @@ class UnitCurationView(QWidget):
         ]
         if not targets:
             return 0
+
+        # Save a single compound undo snapshot for the entire batch
+        sg = self.state.spike_groups[unit_idx]
+        if hasattr(self.state, "save_undo") and getattr(sg, "event", None) is not None:
+            prev_evt = sg.event.copy()
+            first_stim = int(targets[0].stim_idx)
+
+            def _undo_bulk(
+                u_idx=unit_idx,
+                evt=prev_evt,
+                stimno=first_stim,
+                st=self.state,
+            ):
+                if 0 <= u_idx < len(st.spike_groups):
+                    evt.sort()
+                    st.spike_groups[u_idx].event = evt
+                    st.update_idx_arrs()
+                    st.onUnitChange.emit(stimno)
+                    st.onNewSpikeEvents.emit(u_idx)
+
+            self.state.save_undo(_undo_bulk)
+
         for m in targets:
             self.state.setUnit(
                 int(m.suggested_sample),
                 stimno=int(m.stim_idx),
                 unitid=unit_idx,
+                save_undo=False,
             )
         self.refresh()
         return len(targets)

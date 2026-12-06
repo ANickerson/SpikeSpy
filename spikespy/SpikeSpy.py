@@ -1171,25 +1171,54 @@ class MdiView(QMainWindow):
         return self.newWindow("SpikeProposalConfig", pos=QtAds.RightDockWidgetArea)
 
     def open_or_show_unit_curation(self):
-        """Opens or activates the UnitCurationView dock panel."""
+        """Opens or activates UnitView (PyQtGraph) with its curation drawer expanded,
+        falling back to standalone UnitCurationView if PyQtGraph is unavailable."""
+        def _reveal_dock(dw):
+            if dw.isClosed():
+                dw.toggleView(True)
+                if dw.dockAreaWidget() is None:
+                    self.dock_manager.addDockWidget(QtAds.RightDockWidgetArea, dw)
+            dw.show()
+            dw.raise_()
+            if dw.dockAreaWidget() is not None:
+                try:
+                    dw.dockAreaWidget().setCurrentDockWidget(dw)
+                except Exception:
+                    pass
+            if hasattr(dw, "setAsCurrentTab") and callable(getattr(dw, "setAsCurrentTab")):
+                try:
+                    dw.setAsCurrentTab()
+                except Exception:
+                    pass
+
+        if _has_pg and "UnitView (PyQtGraph)" in self.window_options:
+            for dw in self.dock_manager.dockWidgets():
+                w = dw.widget()
+                target = None
+                if isinstance(w, UnitPGView):
+                    target = w
+                elif hasattr(w, "inner_widget") and isinstance(
+                    getattr(w, "inner_widget", None), UnitPGView
+                ):
+                    target = w.inner_widget
+                if target is not None:
+                    _reveal_dock(dw)
+                    target.set_curation_expanded(True)
+                    return target
+            w = self.newWindow("UnitView (PyQtGraph)", pos=QtAds.RightDockWidgetArea)
+            target = (
+                w
+                if isinstance(w, UnitPGView)
+                else getattr(w, "inner_widget", None)
+            )
+            if isinstance(target, UnitPGView):
+                target.set_curation_expanded(True)
+                return target
+            return w
+
         for dw in self.dock_manager.dockWidgets():
             if isinstance(dw.widget(), UnitCurationView):
-                if dw.isClosed():
-                    dw.toggleView(True)
-                    if dw.dockAreaWidget() is None:
-                        self.dock_manager.addDockWidget(QtAds.RightDockWidgetArea, dw)
-                dw.show()
-                dw.raise_()
-                if dw.dockAreaWidget() is not None:
-                    try:
-                        dw.dockAreaWidget().setCurrentDockWidget(dw)
-                    except Exception:
-                        pass
-                if hasattr(dw, "setAsCurrentTab") and callable(getattr(dw, "setAsCurrentTab")):
-                    try:
-                        dw.setAsCurrentTab()
-                    except Exception:
-                        pass
+                _reveal_dock(dw)
                 try:
                     dw.widget().refresh()
                 except Exception:

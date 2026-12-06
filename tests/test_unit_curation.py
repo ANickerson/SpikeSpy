@@ -254,3 +254,47 @@ def test_proposal_accept_and_curate_and_algorithm_rescan_dialog(qtbot):
     panel.btn_accept_and_curate.click()
     assert len(curation_requests) == 1
     assert curation_requests[0] == state.cur_spike_group
+
+
+def test_unit_pg_view_embedded_curation_and_compound_undo(qtbot):
+    from spikespy.UnitPGView import UnitPGView
+
+    erp, detections, _true_samples, sr_hz = _make_synthetic_curation_erp()
+    state = _make_state_with_unit(erp, detections, sr_hz)
+
+    uv = UnitPGView(state=state)
+    qtbot.addWidget(uv)
+
+    # Collapsed by default; badge shows counts once refreshed
+    assert uv.is_curation_expanded() is False
+    uv.curation_view.spin_window_ms.setValue(6.0)
+    uv.set_curation_expanded(True)
+    assert uv.is_curation_expanded() is True
+    assert "outliers" in uv.btn_toggle_curation.text() or "missed" in uv.btn_toggle_curation.text()
+
+    # Selecting an item with a suggested_sample populates the green suggested_curve overlay
+    assert uv.curation_view.table_queue.rowCount() >= 2
+    uv.curation_view._on_cell_clicked(0, 0)
+    x_data, y_data = uv.suggested_curve.getData()
+    assert x_data is not None and len(x_data) > 5
+    assert y_data is not None and len(y_data) == len(x_data)
+
+    # Settings round-trip
+    saved = uv.get_settings()
+    assert saved["curation_expanded"] is True
+    uv.set_curation_expanded(False)
+    assert uv.is_curation_expanded() is False
+    x_cleared, _ = uv.suggested_curve.getData()
+    assert x_cleared is None or len(x_cleared) == 0
+    uv.set_settings(saved)
+    assert uv.is_curation_expanded() is True
+
+    # Compound Undo: accept_high_confidence_gaps inserts >=2 gaps and a single undo reverts all of them
+    sg = state.spike_groups[0]
+    assert sg.idx_arr[15] is None and sg.idx_arr[19] is None
+    n_inserted = uv.curation_view.accept_high_confidence_gaps(min_confidence=0.65)
+    assert n_inserted >= 2
+    assert sg.idx_arr[15] is not None and sg.idx_arr[19] is not None
+    state.undo()
+    assert sg.idx_arr[15] is None and sg.idx_arr[19] is None
+
