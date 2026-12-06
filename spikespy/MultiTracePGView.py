@@ -1930,18 +1930,35 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             else:
                 new_displayed.append(None)
 
+        change_sig = (
+            tuple(new_displayed),
+            target_n,
+            id(self.state.analog_signal) if self.state is not None else None,
+            self.channel_bar.get_channel_mode()
+            if hasattr(self, "channel_bar") and self.channel_bar is not None
+            else None,
+            self.channel_bar.get_target_unit_idx()
+            if hasattr(self, "channel_bar") and self.channel_bar is not None
+            else None,
+        )
+        if getattr(self, "_last_channel_change_sig", None) == change_sig and self.channel_panels:
+            return
+        self._last_channel_change_sig = change_sig
+
         self.displayed_channels = new_displayed
 
         if hasattr(self, "groupSizeSpinBox"):
             with QSignalBlocker(self.groupSizeSpinBox):
                 self.groupSizeSpinBox.setValue(self.group_size_n)
 
+        self._sync_right_axis_data(force=True)
         self.setup_figure()
-        self.reset_right_axes_data()
+        self._schedule_right_axis_update(force=True)
         self.plotsChanged.emit()
 
     @Slot()
     def _on_channel_roles_or_groups_changed(self, *args):
+        self._last_channel_change_sig = None
         if hasattr(self, "channel_bar") and self.channel_bar is not None:
             self.channel_bar.refresh_channels()
         self.setup_figure()
@@ -2241,6 +2258,7 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
 
     @Slot()
     def _on_data_reload(self):
+        self._last_channel_change_sig = None
         self.reset_right_axes_data()
         self.setup_figure()
         if not getattr(self, "_has_initialized_ranges", False):
