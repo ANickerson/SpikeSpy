@@ -62,18 +62,20 @@ def test_active_unit_info_registered_and_singleton_open(qtbot, cockpit_state):
     w1 = mdi.open_or_show_active_unit_info()
     assert isinstance(w1, ActiveUnitInfoView)
 
-    # Calling again reuses the existing dock rather than duplicating
+    # Calling again reuses the existing dedicated sidebar panel rather than duplicating
     w2 = mdi.open_or_show_active_unit_info()
     assert w2 is w1
+    assert mdi.sidebar.get_panel("active_unit_info") is w1
     info_docks = [
         dw for dw in mdi.dock_manager.dockWidgets() if isinstance(dw.widget(), ActiveUnitInfoView)
     ]
-    assert len(info_docks) == 1
+    assert len(info_docks) == 0
 
-    # Closing and re-opening still reuses or opens cleanly without duplicating
-    info_docks[0].closeDockWidget()
+    # Collapsing and re-opening still reuses the same dedicated sidebar panel
+    mdi.set_sidebar_collapsed(True)
     w3 = mdi.open_or_show_active_unit_info()
-    assert isinstance(w3, ActiveUnitInfoView)
+    assert w3 is w1
+    assert mdi.is_sidebar_collapsed() is False
 
 
 def test_live_cockpit_pill_and_follow_live_updates(qtbot, cockpit_state):
@@ -181,7 +183,7 @@ def test_live_search_and_tracking_layouts(qtbot, cockpit_state):
     widgets_track = [dw.widget() for dw in mdi.dock_manager.dockWidgets()]
     types_track = [type(w) for w in widgets_track]
 
-    assert ActiveUnitInfoView in types_track
+    assert isinstance(mdi.sidebar.active_widget(), ActiveUnitInfoView)
     assert SpikeGroupTableView in types_track
     if _has_pg:
         from spikespy.MultiTracePGView import MultiTracePGView

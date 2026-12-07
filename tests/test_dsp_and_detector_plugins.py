@@ -442,12 +442,12 @@ def test_legacy_mpl_package_and_left_docked_property_pane(qtbot):
     # Clicking or opening a non-configurable panel (SpikeGroupTable) retains SingleTracePGView in property pane
     w_tbl = mdi.newWindow("SpikeGroupTable")
     assert mdi.settings_panel.active_view is w_st
-    mdi.settings_panel.setActiveView(mdi.btn_add_panel)
+    mdi.settings_panel.setActiveView(mdi.toolbar)
     assert mdi.settings_panel.active_view is w_st
 
 
 def test_matplotlib_panels_in_legacy_add_panel_menu(qtbot):
-    """Verify Matplotlib-based panels are grouped under the Legacy submenu in Add Panel dropdowns."""
+    """Verify Matplotlib-based panels are grouped under the Legacy submenu in the Panels menu."""
     from spikespy.SpikeSpy import MdiView
     from spikespy.ChannelGroupContainer import ChannelGroupContainerView
 
@@ -457,7 +457,7 @@ def test_matplotlib_panels_in_legacy_add_panel_menu(qtbot):
 
     submenus = {
         act.text(): [a.text() for a in act.menu().actions()]
-        for act in mdi.btn_add_panel.menu().actions()
+        for act in mdi.panels_menu.actions()
         if act.menu() is not None
     }
     assert "Legacy" in submenus

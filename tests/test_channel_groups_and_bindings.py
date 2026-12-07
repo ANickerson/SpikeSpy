@@ -428,12 +428,12 @@ def test_layout_presets_and_named_perspectives(qtbot, mock_multichannel_state):
     # 1. Shared Channel Group Suite
     spy.apply_default_layout("Shared Channel Group Suite")
     dock_widgets = spy.dock_manager.dockWidgets()
-    assert len(dock_widgets) >= 4
+    assert len(dock_widgets) >= 3
     widget_types = [type(dw.widget()) for dw in dock_widgets]
     assert MultiTraceView in widget_types
     assert SingleTraceView in widget_types
     assert UnitView in widget_types
-    assert SharedChannelPanel in widget_types
+    assert isinstance(spy.sidebar.active_widget(), SharedChannelPanel)
 
     # Viewers in Shared Channel Group Suite are bound to Shared Group A
     for dw in dock_widgets:
@@ -479,7 +479,7 @@ def test_layout_presets_and_named_perspectives(qtbot, mock_multichannel_state):
         if not spy._is_permanent_sidebar_dock(dw)
     ]
     assert len(workspace_docks) == 0
-    assert len(spy._permanent_sidebar_docks) == 7
+    assert spy.sidebar.count() == 7
 
     ok = spy.load_perspective("MyNamedPerspective")
     assert ok is True

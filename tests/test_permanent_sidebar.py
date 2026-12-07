@@ -1,5 +1,4 @@
 import numpy as np
-import PySide6QtAds as QtAds
 import quantities as pq
 import neo
 import pytest
@@ -32,17 +31,19 @@ def sidebar_state():
     return state
 
 
-def test_permanent_sidebar_initial_state(qtbot, sidebar_state):
+def test_vscode_sidebar_initial_state(qtbot, sidebar_state):
     mdi = MdiView(state=sidebar_state, check_updates=False)
     qtbot.addWidget(mdi)
     mdi.show()
     qtbot.wait(20)
 
-    # Expanded by default on the left with all 7 permanent sub-panels
+    # Expanded by default with all 7 permanent panels in the dedicated ActivitySidebar
     assert mdi.is_sidebar_collapsed() is False
-    assert len(mdi._permanent_sidebar_docks) == 7
+    assert mdi.sidebar.count() == 7
+    assert mdi.sidebar.active_panel_id() == "view_settings"
+    assert mdi.sidebar.active_widget() is mdi.settings_panel
 
-    widget_types = [type(dw.widget()) for dw in mdi._permanent_sidebar_docks]
+    widget_types = [type(w) for w in mdi.sidebar.panel_widgets()]
     assert widget_types == [
         ViewSettingsPanel,
         ViewSettingsPanel,
@@ -62,58 +63,28 @@ def test_permanent_sidebar_initial_state(qtbot, sidebar_state):
         assert sp.page_bar.isVisible() is False
     assert mdi.stream_settings_panel.header_frame.isVisible() is False
 
-    # All 7 share the same left dock area and are non-closable + pinnable
-    areas = {dw.dockAreaWidget() for dw in mdi._permanent_sidebar_docks}
-    assert len(areas) == 1
-    area = next(iter(areas))
-    assert area is not None
-    assert area.currentDockWidget() is mdi.dock_settings
-
-    for dw in mdi._permanent_sidebar_docks:
-        features = dw.features()
-        is_closable = features.testFlag(QtAds.CDockWidget.DockWidgetClosable) if hasattr(features, "testFlag") else bool(features & QtAds.CDockWidget.DockWidgetClosable)
-        is_pinnable = features.testFlag(QtAds.CDockWidget.DockWidgetPinnable) if hasattr(features, "testFlag") else bool(features & QtAds.CDockWidget.DockWidgetPinnable)
-        assert not is_closable
-        assert is_pinnable
+    # Dedicated sidebar lives outside QtAds dock_manager
+    assert len(mdi.dock_manager.dockWidgets()) == 0
 
 
-def test_permanent_sidebar_survives_closing_all_windows(qtbot, sidebar_state):
+def test_vscode_sidebar_survives_closing_all_windows(qtbot, sidebar_state):
     mdi = MdiView(state=sidebar_state, check_updates=False)
     qtbot.addWidget(mdi)
     mdi.show()
     qtbot.wait(20)
 
-    mt = mdi.newWindow("MultiTrace")
-    st = mdi.newWindow("SingleTraceView")
-    qtbot.wait(20)
-
-    # Close workspace windows individually
-    for dw in list(mdi.dock_manager.dockWidgets()):
-        if not mdi._is_permanent_sidebar_dock(dw):
-            dw.closeDockWidget()
-            mdi.dock_manager.removeDockWidget(dw)
-    qtbot.wait(20)
-
-    # All permanent sidebar docks remain docked and open
-    remaining = mdi.dock_manager.dockWidgets()
-    for dw in mdi._permanent_sidebar_docks:
-        assert dw in remaining
-        assert not dw.isClosed()
-
-    # Also test clear_dock_area()
     mdi.newWindow("MultiTrace")
+    mdi.newWindow("SingleTraceView")
+    qtbot.wait(20)
+
     mdi.clear_dock_area()
     qtbot.wait(20)
-    remaining_after_clear = mdi.dock_manager.dockWidgets()
-    workspace_after_clear = [
-        dw for dw in remaining_after_clear if not mdi._is_permanent_sidebar_dock(dw)
-    ]
-    assert len(workspace_after_clear) == 0
-    for dw in mdi._permanent_sidebar_docks:
-        assert dw in remaining_after_clear
+    assert len(mdi.dock_manager.dockWidgets()) == 0
+    assert mdi.sidebar.count() == 7
+    assert mdi.is_sidebar_collapsed() is False
 
 
-def test_permanent_sidebar_collapse_expand_and_focus_respect(qtbot, sidebar_state):
+def test_vscode_sidebar_collapse_expand_and_no_raise_on_focus(qtbot, sidebar_state):
     mdi = MdiView(state=sidebar_state, check_updates=False)
     qtbot.addWidget(mdi)
     mdi.show()
@@ -123,39 +94,72 @@ def test_permanent_sidebar_collapse_expand_and_focus_respect(qtbot, sidebar_stat
     st = mdi.newWindow("SingleTraceView")
     qtbot.wait(20)
 
-    # Collapse into left auto-hide sidebar
-    assert mdi.toggle_sidebar_collapsed() is True
-    qtbot.wait(20)
-    assert mdi.is_sidebar_collapsed() is True
-    left_rail = mdi.dock_manager.autoHideSideBar(QtAds.SideBarLeft)
-    assert left_rail is not None
-    assert left_rail.count() == 7
+    # Switch to Active Unit Info tab in sidebar
+    mdi.open_or_show_active_unit_info()
+    assert mdi.sidebar.active_panel_id() == "active_unit_info"
 
-    # Clicking/selecting a workspace view updates all sidebar settings sub-panels without un-collapsing
-    notify_view_selected(st, ensure_panel_visible=True)
+    # Focusing/selecting a workspace view updates settings silently WITHOUT bringing View Settings to front
+    notify_view_selected(st)
     qtbot.wait(20)
     assert mdi.settings_panel.active_view is st
     assert mdi.channels_settings_panel.active_view is st
     assert mdi.nav_settings_panel.active_view is st
-    assert mdi.is_sidebar_collapsed() is True
+    assert mdi.sidebar.active_panel_id() == "active_unit_info"
 
-    # Closing all workspace windows while collapsed still keeps all 7 tabs in the left rail
-    mdi.clear_dock_area()
-    qtbot.wait(20)
+    # Clicking the already-active Activity Bar icon collapses the sidebar (VS Code behavior)
+    active_btn = mdi.sidebar.get_entry("active_unit_info").button
+    active_btn.click()
     assert mdi.is_sidebar_collapsed() is True
-    assert mdi.dock_manager.autoHideSideBar(QtAds.SideBarLeft).count() == 7
+    assert mdi.sidebar.sidebar_pane.isVisible() is False
 
-    # Expand back into a single shared left dock area
-    assert mdi.toggle_sidebar_collapsed() is False
+    # Focusing another view while collapsed still updates settings without un-collapsing or switching tabs
+    notify_view_selected(mt, ensure_panel_visible=True)
     qtbot.wait(20)
+    assert mdi.settings_panel.active_view is mt
+    assert mdi.is_sidebar_collapsed() is True
+    assert mdi.sidebar.active_panel_id() == "active_unit_info"
+
+    # Clicking another Activity Bar icon expands and activates that panel
+    mdi.sidebar.get_entry("channels").button.click()
     assert mdi.is_sidebar_collapsed() is False
-    assert mdi.dock_manager.autoHideSideBar(QtAds.SideBarLeft).count() == 0
-    areas = {dw.dockAreaWidget() for dw in mdi._permanent_sidebar_docks}
-    assert len(areas) == 1
-    assert next(iter(areas)) is not None
+    assert mdi.sidebar.active_panel_id() == "channels"
+
+    # Toggle collapse via shortcut/helper works too
+    assert mdi.toggle_sidebar_collapsed() is True
+    assert mdi.toggle_sidebar_collapsed() is False
 
 
-def test_permanent_sidebar_open_helpers_and_layouts_no_duplicates(qtbot, sidebar_state):
+def test_vscode_sidebar_add_remove_and_popout_panels(qtbot, sidebar_state):
+    mdi = MdiView(state=sidebar_state, check_updates=False)
+    qtbot.addWidget(mdi)
+    mdi.show()
+    qtbot.wait(20)
+
+    # '+' menu populates addable panels
+    mdi.sidebar._on_add_menu_about_to_show()
+    menu_texts = [a.text() for a in mdi.sidebar.add_panel_menu.actions() if not a.isSeparator()]
+    assert any("Spike Proposal Config" in t for t in menu_texts)
+    assert any("Pinned View Settings" in t for t in menu_texts)
+
+    # Adding a panel adds an Activity Bar entry and activates it
+    added = mdi.add_panel_to_sidebar("SpikeGroupTable", title="Spike Groups", icon_text="📋")
+    assert added is not None
+    assert mdi.sidebar.count() == 8
+    custom_id = mdi.sidebar.active_panel_id()
+    assert custom_id.startswith("custom_SpikeGroupTable_")
+    assert mdi.sidebar.active_widget() is added
+
+    # Permanent panels cannot be removed by remove_panel()
+    assert mdi.sidebar.remove_panel("view_settings") is None
+    assert mdi.sidebar.count() == 8
+
+    # Popping out moves the custom panel to the main dock workspace
+    mdi.sidebar._popout_panel(custom_id)
+    assert mdi.sidebar.count() == 7
+    assert any(dw.widget() is added for dw in mdi.dock_manager.dockWidgets())
+
+
+def test_vscode_sidebar_open_helpers_and_layouts_no_duplicates(qtbot, sidebar_state):
     mdi = MdiView(state=sidebar_state, check_updates=False)
     qtbot.addWidget(mdi)
     mdi.show()
@@ -169,37 +173,26 @@ def test_permanent_sidebar_open_helpers_and_layouts_no_duplicates(qtbot, sidebar
     assert mdi.open_or_show_shared_channel_panel() is mdi.shared_channel_panel
     assert mdi.open_or_show_neo_settings() is mdi.neo_settings_panel
 
-    # Layouts reuse permanent sidebar panels instead of duplicating them
+    # Layouts reuse dedicated sidebar panels instead of duplicating them in dock_manager
     mdi.apply_default_layout("Shared Channel Group Suite")
     qtbot.wait(20)
-    shared_docks = [
-        dw for dw in mdi.dock_manager.dockWidgetsMap().values()
-        if isinstance(dw.widget(), SharedChannelPanel)
-    ]
-    assert len(shared_docks) == 1
+    assert mdi.sidebar.get_panel("shared_channels") is mdi.shared_channel_panel
+    assert not any(
+        isinstance(dw.widget(), SharedChannelPanel)
+        for dw in mdi.dock_manager.dockWidgetsMap().values()
+    )
 
     mdi.apply_default_layout("Live Tracking Layout (Protocol Execution)")
     qtbot.wait(20)
-    unit_docks = [
-        dw for dw in mdi.dock_manager.dockWidgetsMap().values()
-        if isinstance(dw.widget(), ActiveUnitInfoView)
-    ]
-    assert len(unit_docks) == 1
+    assert mdi.sidebar.get_panel("active_unit_info") is mdi.active_unit_info_panel
+    assert not any(
+        isinstance(dw.widget(), ActiveUnitInfoView)
+        for dw in mdi.dock_manager.dockWidgetsMap().values()
+    )
 
-    # Named perspective save & load preserves permanent sidebar without duplicates
+    # Named perspective save & load preserves dedicated sidebar without duplicates
     mdi.save_perspective_as("SidebarTestPerspective")
     mdi.clear_dock_area()
     assert mdi.load_perspective("SidebarTestPerspective") is True
     qtbot.wait(20)
-    expected_counts = {
-        ViewSettingsPanel: 4,
-        ActiveUnitInfoView: 1,
-        SharedChannelPanel: 1,
-        NeoSettingsView: 1,
-    }
-    for cls, expected in expected_counts.items():
-        matches = [
-            dw for dw in mdi.dock_manager.dockWidgetsMap().values()
-            if isinstance(dw.widget(), cls)
-        ]
-        assert len(matches) == expected
+    assert mdi.sidebar.count() == 7

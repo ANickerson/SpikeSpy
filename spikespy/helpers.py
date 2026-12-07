@@ -223,9 +223,12 @@ def apply_top_bars_visibility(widget, hide: bool):
             tb.setVisible(not hide)
 
 
-def notify_view_selected(view_or_child, ensure_panel_visible: bool = True):
-    """Notifies the main MdiView's ViewSettingsPanel that a view (or one of its child widgets)
-    has been clicked or focused, and ensures the View Settings dock panel is opened/visible.
+def notify_view_selected(view_or_child, ensure_panel_visible: bool = False):
+    """Notifies the main MdiView's ViewSettingsPanel and ActiveViewBar that a view
+    (or one of its child widgets) has been clicked or focused.
+
+    By default (`ensure_panel_visible=False`), updates the settings panels silently
+    without raising, switching sidebar tabs, or expanding a collapsed sidebar.
     """
     if view_or_child is None:
         return
@@ -271,8 +274,8 @@ def notify_view_selected(view_or_child, ensure_panel_visible: bool = True):
                 mdi = fallback_mdi
 
     if mdi is not None and _qt_is_valid(mdi):
-        if getattr(mdi, "settings_panel", None) is None and hasattr(mdi, "open_or_show_view_settings_panel"):
-            mdi.open_or_show_view_settings_panel()
+        if getattr(mdi, "settings_panel", None) is None and hasattr(mdi, "_ensure_permanent_sidebar"):
+            mdi._ensure_permanent_sidebar()
 
         resolved = None
         if hasattr(mdi, "settings_panel") and mdi.settings_panel is not None and _qt_is_valid(mdi.settings_panel):
@@ -281,8 +284,12 @@ def notify_view_selected(view_or_child, ensure_panel_visible: bool = True):
                 if resolved is not None and _qt_is_valid(resolved) and mdi.settings_panel._is_configurable_view(resolved):
                     if not getattr(mdi.settings_panel, "is_pinned", False):
                         mdi.settings_panel.setActiveView(resolved)
+                    if hasattr(mdi, "active_view_bar") and mdi.active_view_bar is not None and _qt_is_valid(mdi.active_view_bar):
+                        mdi.active_view_bar.setActiveView(resolved)
                     if ensure_panel_visible and hasattr(mdi, "open_or_show_view_settings_panel"):
-                        mdi.open_or_show_view_settings_panel()
+                        mdi.open_or_show_view_settings_panel(
+                            reveal_if_collapsed=False, switch_tab=False
+                        )
             except RuntimeError:
                 pass
 

@@ -57,6 +57,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QSplitter,
     QTableView,
     QToolBar,
     QToolButton,
@@ -103,6 +104,8 @@ from .ChannelGroupBar import ChannelGroupBar, ChannelGroupDialog
 from .SharedChannelPanel import SharedChannelPanel
 from .ChannelGroupContainer import ChannelGroupContainerView
 from .ViewSettingsPanel import ViewSettingsPanel
+from .ActiveViewBar import ActiveViewBar
+from .ActivitySidebar import ActivitySidebar
 from .ActiveUnitInfoView import ActiveUnitInfoView
 from .SpikeProposalConfigView import SpikeProposalConfigView
 from .UnitCurationView import UnitCurationView
@@ -419,39 +422,28 @@ class MdiView(QMainWindow):
         dock.setFeature(QtAds.CDockWidget.DockWidgetPinnable, True)
 
     def _init_permanent_sidebar(self):
-        """Creates the permanent, collapsible left sidebar containing core tool sub-panels."""
+        """Populates the dedicated VS Code-style Activity Bar + collapsible left sidebar."""
         self._permanent_sidebar_docks: List[QtAds.CDockWidget] = []
+        self._sidebar_area = None
+        self._sidebar_custom_counter: int = 0
 
         self.settings_panel = ViewSettingsPanel(
             parent=self, state=self.state, initial_page="view", show_page_bar=False
         )
-        self.dock_settings = QtAds.CDockWidget("View Settings")
-        self.dock_settings.setWidget(self.settings_panel)
-        self._configure_permanent_sidebar_dock(self.dock_settings)
-
         self.channels_settings_panel = ViewSettingsPanel(
             parent=self, state=self.state, initial_page="channels", show_page_bar=False
         )
         self.channels_settings_panel.setWindowTitle("Channels")
-        self.dock_channels_settings = QtAds.CDockWidget("Channels")
-        self.dock_channels_settings.setWidget(self.channels_settings_panel)
-        self._configure_permanent_sidebar_dock(self.dock_channels_settings)
 
         self.nav_settings_panel = ViewSettingsPanel(
             parent=self, state=self.state, initial_page="nav", show_page_bar=False
         )
         self.nav_settings_panel.setWindowTitle("Axis Limits")
-        self.dock_nav_settings = QtAds.CDockWidget("Axis Limits")
-        self.dock_nav_settings.setWidget(self.nav_settings_panel)
-        self._configure_permanent_sidebar_dock(self.dock_nav_settings)
 
         self.stream_settings_panel = ViewSettingsPanel(
             parent=self, state=self.state, initial_page="stream", show_page_bar=False
         )
         self.stream_settings_panel.setWindowTitle("Streaming")
-        self.dock_stream_settings = QtAds.CDockWidget("Streaming")
-        self.dock_stream_settings.setWidget(self.stream_settings_panel)
-        self._configure_permanent_sidebar_dock(self.dock_stream_settings)
 
         self._sidebar_settings_panels: List[ViewSettingsPanel] = [
             self.settings_panel,
@@ -461,193 +453,142 @@ class MdiView(QMainWindow):
         ]
 
         self.active_unit_info_panel = ActiveUnitInfoView(parent=self, state=self.state)
-        self.dock_active_unit_info = QtAds.CDockWidget("Active Unit Info")
-        self.dock_active_unit_info.setWidget(self.active_unit_info_panel)
-        self._configure_permanent_sidebar_dock(self.dock_active_unit_info)
-
         self.shared_channel_panel = SharedChannelPanel(parent=self, state=self.state)
-        self.dock_shared_channel = QtAds.CDockWidget("Shared Channels")
-        self.dock_shared_channel.setWidget(self.shared_channel_panel)
-        self._configure_permanent_sidebar_dock(self.dock_shared_channel)
-
         self.neo_settings_panel = NeoSettingsView(parent=self, state=self.state)
-        self.dock_neo_settings = QtAds.CDockWidget("Recording Settings")
-        self.dock_neo_settings.setWidget(self.neo_settings_panel)
-        self._configure_permanent_sidebar_dock(self.dock_neo_settings)
 
-        self._permanent_sidebar_docks = [
-            self.dock_settings,
-            self.dock_channels_settings,
-            self.dock_nav_settings,
-            self.dock_stream_settings,
-            self.dock_active_unit_info,
-            self.dock_shared_channel,
-            self.dock_neo_settings,
-        ]
-
-        sidebar_area = self.dock_manager.addDockWidget(
-            QtAds.LeftDockWidgetArea, self.dock_settings
+        self.sidebar.add_panel(
+            "view_settings", "View Settings", "⚙", self.settings_panel, permanent=True
         )
-        for dock in self._permanent_sidebar_docks[1:]:
-            self.dock_manager.addDockWidgetTabToArea(dock, sidebar_area)
+        self.sidebar.add_panel(
+            "channels", "Channels", "🎛", self.channels_settings_panel, permanent=True
+        )
+        self.sidebar.add_panel(
+            "nav", "Axis Limits", "📏", self.nav_settings_panel, permanent=True
+        )
+        self.sidebar.add_panel(
+            "stream", "Streaming", "📡", self.stream_settings_panel, permanent=True
+        )
+        self.sidebar.add_panel(
+            "active_unit_info", "Active Unit Info", "🎯", self.active_unit_info_panel, permanent=True
+        )
+        self.sidebar.add_panel(
+            "shared_channels", "Shared Channels", "🔗", self.shared_channel_panel, permanent=True
+        )
+        self.sidebar.add_panel(
+            "neo_settings", "Recording Settings", "📼", self.neo_settings_panel, permanent=True
+        )
 
-        self._sidebar_area = sidebar_area
-        if sidebar_area is not None:
-            try:
-                sidebar_area.setCurrentDockWidget(self.dock_settings)
-            except Exception:
-                pass
-        if hasattr(self.dock_settings, "setAsCurrentTab"):
-            try:
-                self.dock_settings.setAsCurrentTab()
-            except Exception:
-                pass
+        self.sidebar.activate_panel("view_settings", reveal_if_collapsed=True, switch_tab=True)
+
+    def _populate_sidebar_add_menu(self, menu: QMenu) -> None:
+        """Populates the Activity Bar '+' menu with panels that can be added to the sidebar."""
+        addable_specs = [
+            ("SpikeProposalConfig", "Spike Proposal Config", "🔬"),
+            ("ChannelPurpose", "Channel Purposes & Preprocessing", "🧪"),
+            ("SpikeGroupTable", "Spike Group Table", "📋"),
+            ("Events", "Events", "⚡"),
+            ("Data", "Data", "📊"),
+            ("OpenEphysLive", "Open Ephys Live", "📻"),
+            ("TrackingView", "Tracking View", "📈"),
+        ]
+        for key, title, icon in addable_specs:
+            if key in self.window_options:
+                menu.addAction(
+                    f"{icon} {title}",
+                    lambda _c=False, k=key, t=title, ic=icon: self.add_panel_to_sidebar(
+                        k, title=t, icon_text=ic, activate=True
+                    ),
+                )
+        menu.addSeparator()
+        menu.addAction(
+            "📌 Pinned View Settings",
+            lambda _c=False: self.add_pinned_settings_to_sidebar(),
+        )
+
+    def add_panel_to_sidebar(
+        self,
+        window_key: str,
+        *,
+        title: Optional[str] = None,
+        icon_text: str = "🧩",
+        activate: bool = True,
+    ) -> Optional[QWidget]:
+        """Creates a panel from `window_options` and adds it to the VS Code-style sidebar."""
+        if window_key not in self.window_options:
+            return None
+        cls = self.window_options[window_key]
+        w = cls(parent=self, state=self.state)
+        self._sidebar_custom_counter += 1
+        panel_title = title or window_key
+        panel_id = f"custom_{window_key}_{self._sidebar_custom_counter}"
+        self.sidebar.add_panel(
+            panel_id, panel_title, icon_text, w, permanent=False, activate=activate
+        )
+        return w
+
+    def add_pinned_settings_to_sidebar(self) -> ViewSettingsPanel:
+        """Creates a pinned ViewSettingsPanel for the currently focused view inside the sidebar."""
+        target = getattr(self.settings_panel, "active_view", None)
+        panel = ViewSettingsPanel(
+            parent=self,
+            state=self.state,
+            initial_page="all",
+            pinned_view=target,
+            show_page_bar=True,
+        )
+        self.extra_settings_panels.append(panel)
+        self._sidebar_custom_counter += 1
+        title = "Pinned Settings"
+        if target is not None and hasattr(panel, "_get_view_display_name"):
+            title = f"Settings: {panel._get_view_display_name(target)}"
+        panel_id = f"custom_pinned_settings_{self._sidebar_custom_counter}"
+        self.sidebar.add_panel(
+            panel_id, title, "📌", panel, permanent=False, activate=True
+        )
+        return panel
+
+    def _on_sidebar_popout_requested(self, panel_id: str, widget: QWidget) -> None:
+        """Moves a user-added sidebar panel out into a main workspace dock widget."""
+        if widget is None:
+            return
+        title = widget.windowTitle() or panel_id
+        dock = QtAds.CDockWidget(title)
+        dock.setWidget(widget)
+        self.dock_manager.addDockWidget(QtAds.RightDockWidgetArea, dock)
+        dock.show()
+        dock.raise_()
 
     def _ensure_permanent_sidebar(self):
-        """Ensures all permanent sidebar panels exist and remain accessible (docked or auto-hidden)."""
-        if not getattr(self, "_permanent_sidebar_docks", None):
+        """Ensures the dedicated left sidebar and its core panels exist."""
+        if getattr(self, "settings_panel", None) is None or self.sidebar.count() == 0:
             self._init_permanent_sidebar()
-            return
-
-        all_docks = set(self.dock_manager.dockWidgetsMap().values())
-        sidebar_area = None
-        for dw in self._permanent_sidebar_docks:
-            try:
-                if dw.autoHideDockContainer() is None and dw.dockAreaWidget() is not None and not dw.isClosed():
-                    sidebar_area = dw.dockAreaWidget()
-                    break
-            except RuntimeError:
-                pass
-
-        for dw in list(self._permanent_sidebar_docks):
-            try:
-                self._configure_permanent_sidebar_dock(dw)
-                in_autohide = dw.autoHideDockContainer() is not None
-                if in_autohide:
-                    continue
-                if dw not in all_docks or dw.dockAreaWidget() is None:
-                    if sidebar_area is None:
-                        sidebar_area = self.dock_manager.addDockWidget(
-                            QtAds.LeftDockWidgetArea, dw
-                        )
-                    else:
-                        self.dock_manager.addDockWidgetTabToArea(dw, sidebar_area)
-                elif dw.isClosed():
-                    dw.toggleView(True)
-                    if dw.dockAreaWidget() is None:
-                        if sidebar_area is None:
-                            sidebar_area = self.dock_manager.addDockWidget(
-                                QtAds.LeftDockWidgetArea, dw
-                            )
-                        else:
-                            self.dock_manager.addDockWidgetTabToArea(dw, sidebar_area)
-            except RuntimeError:
-                pass
-
-        if sidebar_area is not None:
-            self._sidebar_area = sidebar_area
 
     def is_sidebar_collapsed(self) -> bool:
-        """Returns True if all permanent sidebar panels are currently collapsed into the auto-hide rail."""
-        docks = getattr(self, "_permanent_sidebar_docks", [])
-        if not docks:
-            return False
-        for dw in docks:
-            try:
-                if dw.autoHideDockContainer() is None:
-                    return False
-            except RuntimeError:
-                return False
-        return True
+        """Returns True if the dedicated left sidebar pane is currently collapsed."""
+        return self.sidebar.is_collapsed()
 
     def set_sidebar_collapsed(self, collapsed: bool):
-        """Collapses the permanent sidebar into the left auto-hide rail or expands it back to a left dock area."""
+        """Collapses or expands the dedicated left sidebar pane."""
         self._ensure_permanent_sidebar()
-        docks = getattr(self, "_permanent_sidebar_docks", [])
-        if not docks:
-            return
-
-        if collapsed:
-            for dw in docks:
-                try:
-                    if dw.autoHideDockContainer() is None:
-                        dw.setAutoHide(True, QtAds.SideBarLeft)
-                except RuntimeError:
-                    pass
-        else:
-            active_dock = self.dock_settings
-            first_area = None
-            for dw in docks:
-                try:
-                    if dw.autoHideDockContainer() is not None:
-                        dw.setAutoHide(False)
-                    if dw.isClosed():
-                        dw.toggleView(True)
-                    if first_area is None:
-                        if dw.dockAreaWidget() is None:
-                            first_area = self.dock_manager.addDockWidget(
-                                QtAds.LeftDockWidgetArea, dw
-                            )
-                        else:
-                            first_area = dw.dockAreaWidget()
-                    else:
-                        if dw.dockAreaWidget() is not first_area:
-                            self.dock_manager.addDockWidgetTabToArea(dw, first_area)
-                except RuntimeError:
-                    pass
-            if first_area is not None:
-                self._sidebar_area = first_area
-                try:
-                    first_area.setCurrentDockWidget(active_dock)
-                except Exception:
-                    pass
-            if hasattr(active_dock, "setAsCurrentTab"):
-                try:
-                    active_dock.setAsCurrentTab()
-                except Exception:
-                    pass
+        self.sidebar.set_collapsed(collapsed)
 
     def toggle_sidebar_collapsed(self) -> bool:
-        """Toggles the permanent left sidebar between collapsed (auto-hide) and expanded."""
-        new_collapsed = not self.is_sidebar_collapsed()
-        self.set_sidebar_collapsed(new_collapsed)
-        return new_collapsed
+        """Toggles the dedicated left sidebar between collapsed and expanded."""
+        self._ensure_permanent_sidebar()
+        return self.sidebar.toggle_collapsed()
 
-    def _activate_sidebar_dock(
+    def _activate_sidebar_panel(
         self,
-        dock: QtAds.CDockWidget,
+        panel_id: str,
         reveal_if_collapsed: bool = True,
         switch_tab: bool = True,
     ):
         self._ensure_permanent_sidebar()
-        if dock is None:
-            return None
-        container = dock.autoHideDockContainer()
-        if container is not None:
-            if reveal_if_collapsed:
-                try:
-                    container.collapseView(False)
-                except Exception:
-                    dock.show()
-            return dock.widget()
-        if dock.isClosed():
-            dock.toggleView(True)
-            if dock.dockAreaWidget() is None:
-                self.dock_manager.addDockWidget(QtAds.LeftDockWidgetArea, dock)
-        dock.show()
-        if switch_tab:
-            dock.raise_()
-            if dock.dockAreaWidget() is not None:
-                try:
-                    dock.dockAreaWidget().setCurrentDockWidget(dock)
-                except Exception:
-                    pass
-            if hasattr(dock, "setAsCurrentTab") and callable(getattr(dock, "setAsCurrentTab")):
-                try:
-                    dock.setAsCurrentTab()
-                except Exception:
-                    pass
-        return dock.widget()
+        return self.sidebar.activate_panel(
+            panel_id,
+            reveal_if_collapsed=reveal_if_collapsed,
+            switch_tab=switch_tab,
+        )
 
     def clear_dock_area(self, include_sidebar: bool = False):
         """Closes all open workspace dock widgets while preserving the permanent sidebar."""
@@ -967,12 +908,6 @@ class MdiView(QMainWindow):
 
         return opened
 
-    def savePerspectives(self):
-        self.save_perspective_as("main")
-
-    def loadPerspectives(self):
-        self.load_perspective("main")
-
     def prompt_save_perspective(self):
         default_name = "Custom Layout"
         if QApplication.instance() and QApplication.instance().platformName() == "offscreen":
@@ -1076,14 +1011,8 @@ class MdiView(QMainWindow):
         )
 
     def open_or_show_shared_channel_panel(self):
-        """Opens or activates the permanent SharedChannelPanel tab in the sidebar."""
-        self._ensure_permanent_sidebar()
-        if getattr(self, "dock_shared_channel", None) is not None:
-            return self._activate_sidebar_dock(self.dock_shared_channel)
-        for dw in self.dock_manager.dockWidgetsMap().values():
-            if isinstance(dw.widget(), SharedChannelPanel):
-                return self._activate_sidebar_dock(dw)
-        return self.newWindow("SharedChannelPanel", pos=QtAds.BottomDockWidgetArea)
+        """Opens or activates the Shared Channels panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel("shared_channels")
 
     def open_or_show_channel_purpose_panel(self):
         """Opens or activates the ChannelPurposeWidget dock panel."""
@@ -1128,24 +1057,12 @@ class MdiView(QMainWindow):
         return dlg
 
     def open_or_show_active_unit_info(self):
-        """Opens or activates the permanent ActiveUnitInfoView tab in the sidebar."""
-        self._ensure_permanent_sidebar()
-        if getattr(self, "dock_active_unit_info", None) is not None:
-            return self._activate_sidebar_dock(self.dock_active_unit_info)
-        for dw in self.dock_manager.dockWidgetsMap().values():
-            if isinstance(dw.widget(), ActiveUnitInfoView):
-                return self._activate_sidebar_dock(dw)
-        return self.newWindow("ActiveUnitInfo", pos=QtAds.RightDockWidgetArea)
+        """Opens or activates the Active Unit Info panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel("active_unit_info")
 
     def open_or_show_neo_settings(self):
-        """Opens or activates the permanent Recording Settings (NeoSettingsView) tab in the sidebar."""
-        self._ensure_permanent_sidebar()
-        if getattr(self, "dock_neo_settings", None) is not None:
-            return self._activate_sidebar_dock(self.dock_neo_settings)
-        for dw in self.dock_manager.dockWidgetsMap().values():
-            if isinstance(dw.widget(), NeoSettingsView):
-                return self._activate_sidebar_dock(dw)
-        return self.newWindow("Settings", pos=QtAds.LeftDockWidgetArea)
+        """Opens or activates the Recording Settings (NeoSettingsView) panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel("neo_settings")
 
     def open_or_show_spike_proposal_config(self):
         """Opens or activates the SpikeProposalConfigView dock panel."""
@@ -1229,10 +1146,9 @@ class MdiView(QMainWindow):
     def open_or_show_view_settings_panel(
         self, reveal_if_collapsed: bool = True, switch_tab: bool = True
     ):
-        """Opens or brings to front the permanent View Settings panel in the left sidebar."""
-        self._ensure_permanent_sidebar()
-        return self._activate_sidebar_dock(
-            self.dock_settings,
+        """Opens or brings to front the View Settings panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel(
+            "view_settings",
             reveal_if_collapsed=reveal_if_collapsed,
             switch_tab=switch_tab,
         )
@@ -1240,10 +1156,9 @@ class MdiView(QMainWindow):
     def open_or_show_channels_settings_panel(
         self, reveal_if_collapsed: bool = True, switch_tab: bool = True
     ):
-        """Opens or brings to front the Channels settings sub-panel in the left sidebar."""
-        self._ensure_permanent_sidebar()
-        return self._activate_sidebar_dock(
-            self.dock_channels_settings,
+        """Opens or brings to front the Channels settings panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel(
+            "channels",
             reveal_if_collapsed=reveal_if_collapsed,
             switch_tab=switch_tab,
         )
@@ -1251,10 +1166,9 @@ class MdiView(QMainWindow):
     def open_or_show_nav_settings_panel(
         self, reveal_if_collapsed: bool = True, switch_tab: bool = True
     ):
-        """Opens or brings to front the Axis Limits settings sub-panel in the left sidebar."""
-        self._ensure_permanent_sidebar()
-        return self._activate_sidebar_dock(
-            self.dock_nav_settings,
+        """Opens or brings to front the Axis Limits settings panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel(
+            "nav",
             reveal_if_collapsed=reveal_if_collapsed,
             switch_tab=switch_tab,
         )
@@ -1262,10 +1176,9 @@ class MdiView(QMainWindow):
     def open_or_show_stream_settings_panel(
         self, reveal_if_collapsed: bool = True, switch_tab: bool = True
     ):
-        """Opens or brings to front the Streaming settings sub-panel in the left sidebar."""
-        self._ensure_permanent_sidebar()
-        return self._activate_sidebar_dock(
-            self.dock_stream_settings,
+        """Opens or brings to front the Streaming settings panel in the dedicated sidebar."""
+        return self._activate_sidebar_panel(
+            "stream",
             reveal_if_collapsed=reveal_if_collapsed,
             switch_tab=switch_tab,
         )
@@ -1449,7 +1362,7 @@ class MdiView(QMainWindow):
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
             if isinstance(obj, QWidget):
-                notify_view_selected(obj, ensure_panel_visible=(event.type() == QEvent.MouseButtonPress))
+                notify_view_selected(obj, ensure_panel_visible=False)
         return super().eventFilter(obj, event)
 
     def apply_default_layout(self, layout_name: str):
@@ -1576,12 +1489,37 @@ class MdiView(QMainWindow):
         QtAds.CDockManager.setAutoHideConfigFlag(
             QtAds.CDockManager.AutoHideHasCloseButton, False
         )
-        self.dock_manager = QtAds.CDockManager(self)
+        # Dedicated VS Code-style Activity Bar + collapsible Sidebar alongside the main QtAds workspace
+        self._central_container = QWidget(self)
+        central_layout = QHBoxLayout(self._central_container)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+
+        self.sidebar = ActivitySidebar(self._central_container)
+        self.sidebar.set_add_menu_builder(self._populate_sidebar_add_menu)
+        self.sidebar.popoutRequested.connect(self._on_sidebar_popout_requested)
+
+        self.main_splitter = QSplitter(Qt.Horizontal, self._central_container)
+        self.main_splitter.setChildrenCollapsible(False)
+
+        self.dock_host = QMainWindow(self.main_splitter)
+        self.dock_host.setWindowFlags(Qt.Widget)
+        self.dock_manager = QtAds.CDockManager(self.dock_host)
         self.dock_manager.addPerspective("main")
         self.dock_manager.dockAreaCreated.connect(self._on_dock_area_created)
         if hasattr(self.dock_manager, "openedDockAreas"):
             for da in self.dock_manager.openedDockAreas():
                 self._on_dock_area_created(da)
+
+        self.main_splitter.addWidget(self.sidebar.sidebar_pane)
+        self.main_splitter.addWidget(self.dock_host)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes([280, 920])
+
+        central_layout.addWidget(self.sidebar.activity_bar)
+        central_layout.addWidget(self.main_splitter, 1)
+        self.setCentralWidget(self._central_container)
 
         # Permanent collapsible Left Sidebar (expanded by default)
         self._init_permanent_sidebar()
@@ -1623,89 +1561,20 @@ class MdiView(QMainWindow):
 
         self.toolbar = self.addToolBar("Main")
 
-        # 1. [+ Add Panel ▾] QToolButton with categorized popup menu
-        self.btn_add_panel = QToolButton(self)
-        self.btn_add_panel.setText("+ Add Panel ▾")
-        self.btn_add_panel.setPopupMode(QToolButton.InstantPopup)
-        add_panel_menu = QMenu(self.btn_add_panel)
-
-        menu_traces = add_panel_menu.addMenu("Trace & Heatmap Views")
-        if "MultiTrace (PyQtGraph)" in self.window_options:
-            menu_traces.addAction("MultiTrace (PyQtGraph)", lambda: self.newWindow("MultiTrace (PyQtGraph)"))
-        if "MultiTraceFixed (PyQtGraph)" in self.window_options:
-            menu_traces.addAction("MultiTraceFixed (PyQtGraph)", lambda: self.newWindow("MultiTraceFixed (PyQtGraph)"))
-        if "SingleTrace (PyQtGraph)" in self.window_options:
-            menu_traces.addAction("SingleTrace (PyQtGraph)", lambda: self.newWindow("SingleTrace (PyQtGraph)"))
-        menu_traces.addAction("TrackingView", lambda: self.newWindow("TrackingView"))
-        menu_traces.addAction("OpenEphysLive", lambda: self.newWindow("OpenEphysLive"))
-
-        menu_unit = add_panel_menu.addMenu("Unit Analysis")
-        menu_unit.addAction("Active Unit Info & Tracking", lambda: self.open_or_show_active_unit_info())
-        menu_unit.addAction("Spike Proposal Config", lambda: self.open_or_show_spike_proposal_config())
-        if "UnitView (PyQtGraph)" in self.window_options:
-            menu_unit.addAction("UnitView (PyQtGraph)", lambda: self.newWindow("UnitView (PyQtGraph)"))
-        if "UnitFootprint (PyQtGraph)" in self.window_options:
-            menu_unit.addAction("UnitFootprint (PyQtGraph)", lambda: self.newWindow("UnitFootprint (PyQtGraph)"))
-
-        menu_channels = add_panel_menu.addMenu("Channel Groups")
-        menu_channels.addAction("Channel Group Sub-Window", lambda: self.newWindow("ChannelGroupContainer"))
-        menu_channels.addAction("Shared Channel Controller", lambda: self.open_or_show_shared_channel_panel())
-        menu_channels.addAction("Channel Purposes & Preprocessing", lambda: self.open_or_show_channel_purpose_panel())
-
-        menu_tables = add_panel_menu.addMenu("Tables & Controllers")
-        menu_tables.addAction("Active Unit Info & Tracking", lambda: self.open_or_show_active_unit_info())
-        menu_tables.addAction("Spike Proposal Config", lambda: self.open_or_show_spike_proposal_config())
-        menu_tables.addAction("Channel Purposes & Preprocessing", lambda: self.open_or_show_channel_purpose_panel())
-        menu_tables.addAction("View Settings Panel", lambda: self.open_or_show_view_settings_panel())
-        menu_tables.addAction("Channels Settings Panel", lambda: self.open_or_show_channels_settings_panel())
-        menu_tables.addAction("Axis Limits Panel", lambda: self.open_or_show_nav_settings_panel())
-        menu_tables.addAction("Streaming Settings Panel", lambda: self.open_or_show_stream_settings_panel())
-        menu_tables.addAction("Pinned Settings for Active View", lambda: self.new_settings_panel(pinned=True))
-        menu_tables.addAction("SharedChannelPanel", lambda: self.open_or_show_shared_channel_panel())
-        menu_tables.addAction("SpikeGroupTable", lambda: self.newWindow("SpikeGroupTable"))
-        menu_tables.addAction("Events", lambda: self.newWindow("Events"))
-        menu_tables.addAction("Data", lambda: self.newWindow("Data"))
-        menu_tables.addAction("Recording Settings", lambda: self.open_or_show_neo_settings())
-
-        add_panel_menu.addSeparator()
-        menu_legacy = add_panel_menu.addMenu("Legacy")
-        menu_legacy.addAction("MultiTrace (Matplotlib)", lambda: self.newWindow("MultiTrace"))
-        menu_legacy.addAction("MultiTraceFixedView (Matplotlib)", lambda: self.newWindow("MultiTraceFixedView"))
-        menu_legacy.addAction("SingleTraceView (Matplotlib)", lambda: self.newWindow("SingleTraceView"))
-        menu_legacy.addAction("UnitView (Matplotlib)", lambda: self.newWindow("UnitView"))
-        menu_legacy.addAction("UnitFootprintView (Matplotlib)", lambda: self.newWindow("UnitFootprintView"))
-
-        self.btn_add_panel.setMenu(add_panel_menu)
-        self.toolbar.addWidget(self.btn_add_panel)
-
-        # 2. [ 🎛 Shared Channel Controller ] QAction
-        self.act_shared_ctrl = QAction("🎛 Shared Channel Controller", self)
+        # Shared actions exposed in the top menu bar (and referenced by shortcuts/tests)
+        self.act_shared_ctrl = QAction("Shared Channel Controller...", self)
         self.act_shared_ctrl.setToolTip("Open or bring to focus the Shared Channel Controller panel")
         self.act_shared_ctrl.triggered.connect(self.open_or_show_shared_channel_panel)
-        self.toolbar.addAction(self.act_shared_ctrl)
 
-        self.act_unit_info = QAction("🎯 Active Unit Info", self)
+        self.act_unit_info = QAction("Active Unit Info & Tracking...", self)
         self.act_unit_info.setToolTip("Open or bring to focus the Active Unit Info & Tracking panel")
         self.act_unit_info.triggered.connect(self.open_or_show_active_unit_info)
-        self.toolbar.addAction(self.act_unit_info)
 
-        self.act_proposal_config = QAction("🔬 Proposal Config", self)
+        self.act_proposal_config = QAction("Spike Proposal Config...", self)
         self.act_proposal_config.setToolTip("Open or bring to focus the Spike Proposal & Candidate Search Configuration panel")
         self.act_proposal_config.triggered.connect(self.open_or_show_spike_proposal_config)
-        self.toolbar.addAction(self.act_proposal_config)
 
-        # 3. [ 📐 Layouts ▾ ] QToolButton with popup menu
-        self.btn_layouts = QToolButton(self)
-        self.btn_layouts.setText("📐 Layouts ▾")
-        self.btn_layouts.setPopupMode(QToolButton.InstantPopup)
-        self._layout_menu = QMenu(self.btn_layouts)
-        self._layout_menu.aboutToShow.connect(self._rebuild_layouts_menu)
-        self.btn_layouts.setMenu(self._layout_menu)
-        self._rebuild_layouts_menu()
-        self.toolbar.addWidget(self.btn_layouts)
-
-        # 3b. Global Mouse Mode Bar (applies across all views)
-        self.toolbar.addSeparator()
+        # Global Mouse Mode Bar (applies across all views)
 
         self.btn_mouse_select = QPushButton("↖ Select", self)
         self.btn_mouse_select.setCheckable(True)
@@ -1814,6 +1683,23 @@ class MdiView(QMainWindow):
         self.btn_add_marker.setMenu(self._marker_menu)
         self._rebuild_protocol_marker_menu()
         self.toolbar.addWidget(self.btn_add_marker)
+
+        # 4b. Contextual Active View Quick-Settings Bar
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.active_view_bar = ActiveViewBar(self, state=self.state)
+        self.active_view_bar.openSettingsRequested.connect(
+            lambda: self.open_or_show_view_settings_panel(
+                reveal_if_collapsed=True, switch_tab=True
+            )
+        )
+        self.active_view_bar.settingsChanged.connect(
+            self._on_active_view_bar_settings_changed
+        )
+        if hasattr(self, "settings_panel") and self.settings_panel is not None:
+            self.settings_panel.settingsChanged.connect(
+                self._on_settings_panel_changed_for_bar
+            )
+        self.addToolBar(Qt.TopToolBarArea, self.active_view_bar)
 
         # 5. Secondary Live UX Strip (hidden when all sub-bars are inactive)
         self.addToolBarBreak(Qt.TopToolBarArea)
@@ -1992,18 +1878,67 @@ class MdiView(QMainWindow):
 
         self.settings_file.endArray()
 
-        edit_menu = self.menubar.addMenu("&Edit")
-        edit_menu.addAction(
+        self.edit_menu = self.menubar.addMenu("&Edit")
+        self.edit_menu.addAction(
             QAction(
-                "undo", self, shortcut="Ctrl+Z", triggered=lambda: self.state.undo()
+                "Undo", self, shortcut="Ctrl+Z", triggered=lambda: self.state.undo()
             )
         )
-        edit_menu.addAction(
-            QAction("save perspective", self, triggered=self.savePerspectives)
-        )
-        edit_menu.addAction(
-            QAction("load perspective", self, triggered=self.loadPerspectives)
-        )
+
+        # Panels menu (formerly "+ Add Panel" dropdown on toolbar)
+        self.panels_menu = self.menubar.addMenu("&Panels")
+
+        menu_traces = self.panels_menu.addMenu("Trace & Heatmap Views")
+        if "MultiTrace (PyQtGraph)" in self.window_options:
+            menu_traces.addAction("MultiTrace (PyQtGraph)", lambda: self.newWindow("MultiTrace (PyQtGraph)"))
+        if "MultiTraceFixed (PyQtGraph)" in self.window_options:
+            menu_traces.addAction("MultiTraceFixed (PyQtGraph)", lambda: self.newWindow("MultiTraceFixed (PyQtGraph)"))
+        if "SingleTrace (PyQtGraph)" in self.window_options:
+            menu_traces.addAction("SingleTrace (PyQtGraph)", lambda: self.newWindow("SingleTrace (PyQtGraph)"))
+        menu_traces.addAction("TrackingView", lambda: self.newWindow("TrackingView"))
+        menu_traces.addAction("OpenEphysLive", lambda: self.newWindow("OpenEphysLive"))
+
+        menu_unit = self.panels_menu.addMenu("Unit Analysis")
+        menu_unit.addAction("Active Unit Info & Tracking", lambda: self.open_or_show_active_unit_info())
+        menu_unit.addAction("Spike Proposal Config", lambda: self.open_or_show_spike_proposal_config())
+        if "UnitView (PyQtGraph)" in self.window_options:
+            menu_unit.addAction("UnitView (PyQtGraph)", lambda: self.newWindow("UnitView (PyQtGraph)"))
+        if "UnitFootprint (PyQtGraph)" in self.window_options:
+            menu_unit.addAction("UnitFootprint (PyQtGraph)", lambda: self.newWindow("UnitFootprint (PyQtGraph)"))
+
+        menu_channels = self.panels_menu.addMenu("Channel Groups")
+        menu_channels.addAction("Channel Group Sub-Window", lambda: self.newWindow("ChannelGroupContainer"))
+        menu_channels.addAction("Shared Channel Controller", lambda: self.open_or_show_shared_channel_panel())
+        menu_channels.addAction("Channel Purposes & Preprocessing", lambda: self.open_or_show_channel_purpose_panel())
+
+        menu_tables = self.panels_menu.addMenu("Tables & Controllers")
+        menu_tables.addAction("Active Unit Info & Tracking", lambda: self.open_or_show_active_unit_info())
+        menu_tables.addAction("Spike Proposal Config", lambda: self.open_or_show_spike_proposal_config())
+        menu_tables.addAction("Channel Purposes & Preprocessing", lambda: self.open_or_show_channel_purpose_panel())
+        menu_tables.addAction("View Settings Panel", lambda: self.open_or_show_view_settings_panel())
+        menu_tables.addAction("Channels Settings Panel", lambda: self.open_or_show_channels_settings_panel())
+        menu_tables.addAction("Axis Limits Panel", lambda: self.open_or_show_nav_settings_panel())
+        menu_tables.addAction("Streaming Settings Panel", lambda: self.open_or_show_stream_settings_panel())
+        menu_tables.addAction("Pinned Settings for Active View", lambda: self.new_settings_panel(pinned=True))
+        menu_tables.addAction("SharedChannelPanel", lambda: self.open_or_show_shared_channel_panel())
+        menu_tables.addAction("SpikeGroupTable", lambda: self.newWindow("SpikeGroupTable"))
+        menu_tables.addAction("Events", lambda: self.newWindow("Events"))
+        menu_tables.addAction("Data", lambda: self.newWindow("Data"))
+        menu_tables.addAction("Recording Settings", lambda: self.open_or_show_neo_settings())
+
+        self.panels_menu.addSeparator()
+        menu_legacy = self.panels_menu.addMenu("Legacy")
+        menu_legacy.addAction("MultiTrace (Matplotlib)", lambda: self.newWindow("MultiTrace"))
+        menu_legacy.addAction("MultiTraceFixedView (Matplotlib)", lambda: self.newWindow("MultiTraceFixedView"))
+        menu_legacy.addAction("SingleTraceView (Matplotlib)", lambda: self.newWindow("SingleTraceView"))
+        menu_legacy.addAction("UnitView (Matplotlib)", lambda: self.newWindow("UnitView"))
+        menu_legacy.addAction("UnitFootprintView (Matplotlib)", lambda: self.newWindow("UnitFootprintView"))
+
+        # Layouts menu (formerly "Layouts" dropdown on toolbar)
+        self.layouts_menu = self.menubar.addMenu("&Layouts")
+        self._layout_menu = self.layouts_menu
+        self._layout_menu.aboutToShow.connect(self._rebuild_layouts_menu)
+        self._rebuild_layouts_menu()
 
         channels_menu = self.menubar.addMenu("&Channels")
         channels_menu.addAction(
@@ -2013,13 +1948,7 @@ class MdiView(QMainWindow):
                 triggered=lambda: self.newWindow("ChannelGroupContainer"),
             )
         )
-        channels_menu.addAction(
-            QAction(
-                "Shared Channel Controller...",
-                self,
-                triggered=self.open_or_show_shared_channel_panel,
-            )
-        )
+        channels_menu.addAction(self.act_shared_ctrl)
         channels_menu.addAction(
             QAction(
                 "Manage Channel Groups...",
@@ -2054,6 +1983,10 @@ class MdiView(QMainWindow):
             )
         )
 
+        # Markers menu (mirrored with the quick "+ Marker" button on the toolbar)
+        self.markers_menu = self.menubar.addMenu("&Markers")
+        self._rebuild_protocol_marker_menu()
+
         view_menu = self.menubar.addMenu("&View")
         self.act_toggle_sidebar = QAction("Toggle Left Sidebar", self, shortcut="Ctrl+B")
         self.act_toggle_sidebar.setToolTip(
@@ -2061,6 +1994,17 @@ class MdiView(QMainWindow):
         )
         self.act_toggle_sidebar.triggered.connect(lambda _checked=False: self.toggle_sidebar_collapsed())
         view_menu.addAction(self.act_toggle_sidebar)
+        self.act_toggle_active_view_bar = QAction("Show Active View Quick Bar", self, checkable=True)
+        self.act_toggle_active_view_bar.setChecked(True)
+        self.act_toggle_active_view_bar.setToolTip(
+            "Show or hide the contextual top bar with quick settings for the focused view"
+        )
+        self.act_toggle_active_view_bar.toggled.connect(
+            lambda checked: self.active_view_bar.setVisible(checked)
+            if hasattr(self, "active_view_bar") and self.active_view_bar is not None
+            else None
+        )
+        view_menu.addAction(self.act_toggle_active_view_bar)
         self.act_close_all_windows = QAction("Close All Windows", self)
         self.act_close_all_windows.setToolTip(
             "Close all workspace windows while keeping the permanent left sidebar"
@@ -2082,6 +2026,9 @@ class MdiView(QMainWindow):
         )
         self.act_hide_top_bars.triggered.connect(lambda checked: self.state.set_hide_view_top_bars(checked))
         view_menu.addAction(self.act_hide_top_bars)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_unit_info)
+        view_menu.addAction(self.act_proposal_config)
         view_menu.addAction(
             QAction("View Settings Panel...", self, triggered=lambda: self.open_or_show_view_settings_panel())
         )
@@ -2378,12 +2325,22 @@ class MdiView(QMainWindow):
         self._rebuild_protocol_marker_shortcuts()
         return list(self._protocol_phases)
 
-    def _rebuild_protocol_marker_menu(self) -> None:
-        menu = getattr(self, "_marker_menu", None)
-        if menu is None:
-            return
+    def _on_active_view_bar_settings_changed(self) -> None:
+        sp = getattr(self, "settings_panel", None)
+        bar = getattr(self, "active_view_bar", None)
+        if sp is not None and bar is not None and bar.active_view is not None:
+            if sp.active_view is bar.active_view:
+                sp.setActiveView(bar.active_view, force=True)
+
+    def _on_settings_panel_changed_for_bar(self) -> None:
+        sp = getattr(self, "settings_panel", None)
+        bar = getattr(self, "active_view_bar", None)
+        if sp is not None and bar is not None and bar.active_view is not None:
+            if sp.active_view is bar.active_view:
+                bar.refresh()
+
+    def _populate_single_protocol_marker_menu(self, menu: QMenu, phases: List[str]) -> QMenu:
         menu.clear()
-        phases = self.get_protocol_phases()
         for idx, preset_label in enumerate(phases, start=1):
             act = menu.addAction(
                 preset_label,
@@ -2395,8 +2352,23 @@ class MdiView(QMainWindow):
         menu.addAction("Custom Marker (M)...", self.prompt_add_protocol_marker)
         menu.addAction("⚙ Configure Phases...", self.open_protocol_phases_dialog)
         menu.addSeparator()
-        self.marker_jump_menu = menu.addMenu("Jump to Marker")
-        self.marker_jump_menu.aboutToShow.connect(self._populate_marker_jump_menu)
+        jump_menu = menu.addMenu("Jump to Marker")
+        jump_menu.aboutToShow.connect(self._populate_marker_jump_menu)
+        return jump_menu
+
+    def _rebuild_protocol_marker_menu(self) -> None:
+        phases = self.get_protocol_phases()
+        self._marker_jump_menus: List[QMenu] = []
+        toolbar_menu = getattr(self, "_marker_menu", None)
+        if toolbar_menu is not None:
+            self.marker_jump_menu = self._populate_single_protocol_marker_menu(toolbar_menu, phases)
+            self._marker_jump_menus.append(self.marker_jump_menu)
+        menubar_menu = getattr(self, "markers_menu", None)
+        if menubar_menu is not None:
+            mb_jump = self._populate_single_protocol_marker_menu(menubar_menu, phases)
+            self._marker_jump_menus.append(mb_jump)
+            if getattr(self, "marker_jump_menu", None) is None:
+                self.marker_jump_menu = mb_jump
         if hasattr(self, "btn_add_marker"):
             n_hotkeys = min(len(phases), 9)
             hotkey_hint = f" / Ctrl+1..{n_hotkeys}" if n_hotkeys > 0 else ""
@@ -2723,30 +2695,36 @@ class MdiView(QMainWindow):
         return None
 
     def _populate_marker_jump_menu(self):
-        menu = getattr(self, "marker_jump_menu", None)
-        if menu is None:
+        menus = list(getattr(self, "_marker_jump_menus", []) or [])
+        primary = getattr(self, "marker_jump_menu", None)
+        if primary is not None and primary not in menus:
+            menus.append(primary)
+        if not menus:
             return
-        menu.clear()
         markers = (
             self.state.get_protocol_markers()
             if self.state is not None and hasattr(self.state, "get_protocol_markers")
             else []
         )
-        if not markers:
-            act = menu.addAction("(No markers)")
-            act.setEnabled(False)
-            return
-        for m in markers:
-            stimno = int(m.get("stimno", 0) or 0)
-            label = str(m.get("label", "Marker"))
-            menu.addAction(
-                f"Sweep #{stimno}: {label}",
-                lambda _checked=False, sw=stimno: (
-                    self.state.setStimNo(sw, user_set=True)
-                    if self.state is not None
-                    else None
-                ),
-            )
+        for menu in menus:
+            if menu is None:
+                continue
+            menu.clear()
+            if not markers:
+                act = menu.addAction("(No markers)")
+                act.setEnabled(False)
+                continue
+            for m in markers:
+                stimno = int(m.get("stimno", 0) or 0)
+                label = str(m.get("label", "Marker"))
+                menu.addAction(
+                    f"Sweep #{stimno}: {label}",
+                    lambda _checked=False, sw=stimno: (
+                        self.state.setStimNo(sw, user_set=True)
+                        if self.state is not None
+                        else None
+                    ),
+                )
 
     def _get_or_open_live_view(self):
         dock = getattr(self, "_open_ephys_live_dock", None)

@@ -370,10 +370,10 @@ def test_saved_layouts_in_dropdown_and_configurable(qtbot):
         mdi.save_perspective_as("_TestLayoutAlpha")
         mdi.save_perspective_as("_TestLayoutBeta")
 
-        # Both appear directly in the Layouts dropdown (no separate Load dialog item)
+        # Both appear directly in the Layouts menu (no separate Load dialog item)
         menu_texts = [
             a.text()
-            for a in mdi.btn_layouts.menu().actions()
+            for a in mdi.layouts_menu.actions()
             if not a.isSeparator()
         ]
         assert "⭐ _TestLayoutAlpha" in menu_texts
@@ -391,7 +391,7 @@ def test_saved_layouts_in_dropdown_and_configurable(qtbot):
         saved = mdi.get_saved_perspectives()
         assert "_TestLayoutAlpha" not in saved
         assert "_TestLayoutRenamed" in saved
-        menu_texts = [a.text() for a in mdi.btn_layouts.menu().actions() if not a.isSeparator()]
+        menu_texts = [a.text() for a in mdi.layouts_menu.actions() if not a.isSeparator()]
         assert "⭐ _TestLayoutRenamed" in menu_texts
 
         # Delete both
