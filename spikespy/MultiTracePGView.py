@@ -4310,12 +4310,52 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     if x0 < x1:
                         self.main_plot.setXRange(x0, x1, padding=0)
 
+            if "viewport_sync" in settings and settings["viewport_sync"] is not None:
+                self.apply_viewport_sync(settings)
+
             if needs_setup:
                 self._update_lines_panels()
             if needs_levels:
                 self.updateAll()
         finally:
             self._applying_shared_visuals = False
+
+    def _viewport_get_x_range_ms(self):
+        from .shared_viewport import get_sampling_rate_hz, sample_to_ms
+
+        sr = get_sampling_rate_hz(self.state)
+        if not sr or sr <= 0 or getattr(self, "main_plot", None) is None:
+            return None
+        pre_offset_s = float(getattr(self.state, "pre_offset_s", 0.0) or 0.0)
+        (x0, x1), _ = self.main_plot.viewRange()
+        lo, hi = min(float(x0), float(x1)), max(float(x0), float(x1))
+        return (sample_to_ms(lo, sr, pre_offset_s), sample_to_ms(hi, sr, pre_offset_s))
+
+    def _viewport_set_x_range_ms(self, x0_ms: float, x1_ms: float) -> None:
+        from .shared_viewport import get_sampling_rate_hz, ms_to_sample
+
+        sr = get_sampling_rate_hz(self.state)
+        if not sr or sr <= 0 or getattr(self, "main_plot", None) is None:
+            return
+        pre_offset_s = float(getattr(self.state, "pre_offset_s", 0.0) or 0.0)
+        s0 = ms_to_sample(x0_ms, sr, pre_offset_s)
+        s1 = ms_to_sample(x1_ms, sr, pre_offset_s)
+        if s0 < s1:
+            self.main_plot.setXRange(s0, s1, padding=0)
+
+    def _viewport_get_stim_range(self):
+        if getattr(self, "main_plot", None) is None:
+            return None
+        _, (y0, y1) = self.main_plot.viewRange()
+        return (min(float(y0), float(y1)), max(float(y0), float(y1)))
+
+    def _viewport_set_stim_range(self, s0: float, s1: float, n_pre=None, n_post=None) -> None:
+        if getattr(self, "main_plot", None) is None:
+            return
+        lo, hi = min(float(s0), float(s1)), max(float(s0), float(s1))
+        if hi <= lo:
+            hi = lo + 1.0
+        self.main_plot.setYRange(lo, hi, padding=0)
 
     # --- Window State & Settings ---
 

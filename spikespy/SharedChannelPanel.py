@@ -219,11 +219,26 @@ class SharedChannelPanel(QWidget):
 
         main_layout.addWidget(vis_box)
 
+        # -------------------------------------------------------------
+        # 6. Shared Viewport (X / Y / Stims & Unit Reference)
+        # -------------------------------------------------------------
+        from .shared_viewport import SharedViewportControlWidget
+
+        vp_box = QGroupBox("Shared Viewport (X / Y / Stims & Unit Reference)", self)
+        vp_layout = QVBoxLayout(vp_box)
+        vp_layout.setContentsMargins(4, 4, 4, 4)
+        self.viewport_control = SharedViewportControlWidget(vp_box, state=state)
+        self.viewport_control.configChanged.connect(self._on_shared_viewport_changed)
+        vp_layout.addWidget(self.viewport_control)
+        main_layout.addWidget(vp_box)
+
         if state is not None:
             self.setState(state)
 
     def setState(self, state: ViewerState):
         self.state = state
+        if hasattr(self, "viewport_control"):
+            self.viewport_control.refresh_units(state)
         if self.state is not None:
             if hasattr(self.state, "onSharedChannelSetChanged"):
                 self.state.onSharedChannelSetChanged.connect(self._on_shared_channel_set_changed)
@@ -525,6 +540,20 @@ class SharedChannelPanel(QWidget):
             if isinstance(cs, (tuple, list)) and len(cs) == 2:
                 self.spin_shared_min_scale.setValue(float(cs[0]))
                 self.spin_shared_max_scale.setValue(float(cs[1]))
+        if hasattr(self, "viewport_control"):
+            self.viewport_control.refresh_units(self.state)
+            self.viewport_control.set_config(vis.get("viewport_sync"))
+
+    def _on_shared_viewport_changed(self, cfg: dict):
+        if self._block_updates or not self.state:
+            return
+        active_set = self.get_active_set()
+        self._block_updates = True
+        try:
+            if hasattr(self.state, "update_shared_viewport_sync"):
+                self.state.update_shared_viewport_sync(active_set, **cfg)
+        finally:
+            self._block_updates = False
 
     def _on_shared_visual_controls_changed(self, *args):
         if self._block_updates:

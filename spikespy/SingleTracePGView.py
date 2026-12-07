@@ -2206,8 +2206,37 @@ class SingleTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     x0, x1 = float(xr[0]), float(xr[1])
                     if x0 < x1:
                         self.main_plot.setXRange(x0, x1, padding=0)
+            if "viewport_sync" in settings and settings["viewport_sync"] is not None:
+                self.apply_viewport_sync(settings)
         finally:
             self._applying_shared_visuals = False
+
+    def _viewport_get_x_range_ms(self):
+        if getattr(self, "main_plot", None) is None:
+            return None
+        (x0, x1), _ = self.main_plot.viewRange()
+        lo, hi = min(float(x0), float(x1)), max(float(x0), float(x1))
+        return (lo * 1000.0, hi * 1000.0)
+
+    def _viewport_set_x_range_ms(self, x0_ms: float, x1_ms: float) -> None:
+        if getattr(self, "main_plot", None) is None:
+            return
+        lo, hi = min(float(x0_ms), float(x1_ms)) / 1000.0, max(float(x0_ms), float(x1_ms)) / 1000.0
+        if lo < hi:
+            self.main_plot.setXRange(lo, hi, padding=0)
+
+    def _viewport_get_y_range_amp(self):
+        if getattr(self, "main_plot", None) is None:
+            return None
+        _, (y0, y1) = self.main_plot.viewRange()
+        return (min(float(y0), float(y1)), max(float(y0), float(y1)))
+
+    def _viewport_set_y_range_amp(self, y0: float, y1: float) -> None:
+        if getattr(self, "main_plot", None) is None:
+            return
+        lo, hi = min(float(y0), float(y1)), max(float(y0), float(y1))
+        if lo < hi:
+            self.main_plot.setYRange(lo, hi, padding=0)
 
     def set_cur_pos(self, x: float):
         if np.isnan(x):

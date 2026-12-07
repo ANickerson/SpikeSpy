@@ -356,6 +356,16 @@ class MultiTraceFixedPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWind
             )
         if hasattr(self.state, "onNewSpikeEvents"):
             self._connect_state(self.state.onNewSpikeEvents, self._on_new_spike_events)
+        if hasattr(self.state, "onContainerVisualSettingsChanged"):
+            self._connect_state(
+                self.state.onContainerVisualSettingsChanged,
+                self._on_container_visual_settings_changed,
+            )
+        if hasattr(self.state, "onSharedVisualSettingsChanged"):
+            self._connect_state(
+                self.state.onSharedVisualSettingsChanged,
+                self._on_shared_visual_settings_changed,
+            )
 
         self._has_initialized_xrange = False
         self._auto_scale_needed = True
@@ -364,6 +374,71 @@ class MultiTraceFixedPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWind
         if erp is not None and len(erp) > 0:
             self._auto_scale_needed = False
         self.update_figure()
+
+    def _on_container_visual_settings_changed(self, settings: Dict):
+        if isinstance(settings, dict):
+            self.apply_shared_visual_settings(settings)
+
+    def _on_shared_visual_settings_changed(self, *args):
+        set_name = None
+        settings = None
+        if len(args) == 1:
+            if isinstance(args[0], dict):
+                settings = args[0]
+            elif isinstance(args[0], str):
+                set_name = args[0]
+        elif len(args) >= 2:
+            set_name = args[0]
+            if isinstance(args[1], dict):
+                settings = args[1]
+
+        bound_set = (
+            self.channel_bar.get_bound_shared_set()
+            if hasattr(self, "channel_bar")
+            and self.channel_bar is not None
+            and hasattr(self.channel_bar, "get_bound_shared_set")
+            else None
+        )
+        if set_name is not None and set_name != bound_set:
+            return
+        if settings is None and self.state is not None and set_name is not None:
+            if hasattr(self.state, "get_shared_visual_settings"):
+                settings = self.state.get_shared_visual_settings(set_name)
+        if isinstance(settings, dict):
+            self.apply_shared_visual_settings(settings)
+
+    def apply_shared_visual_settings(self, settings: Dict):
+        if not isinstance(settings, dict):
+            return
+        if "viewport_sync" in settings and settings["viewport_sync"] is not None:
+            self.apply_viewport_sync(settings)
+
+    def _viewport_get_x_range_ms(self):
+        if getattr(self, "main_plot", None) is None:
+            return None
+        (x0, x1), _ = self.main_plot.viewRange()
+        lo, hi = min(float(x0), float(x1)), max(float(x0), float(x1))
+        return (lo * 1000.0, hi * 1000.0)
+
+    def _viewport_set_x_range_ms(self, x0_ms: float, x1_ms: float) -> None:
+        if getattr(self, "main_plot", None) is None:
+            return
+        lo, hi = min(float(x0_ms), float(x1_ms)) / 1000.0, max(float(x0_ms), float(x1_ms)) / 1000.0
+        if lo < hi:
+            self._has_initialized_xrange = True
+            self.main_plot.setXRange(lo, hi, padding=0)
+
+    def _viewport_set_stim_range(self, s0: float, s1: float, n_pre=None, n_post=None) -> None:
+        focal = int(getattr(self.state, "stimno", 0) or 0) if self.state is not None else 0
+        pre_val = int(n_pre) if n_pre is not None else max(0, int(round(focal - min(s0, s1))))
+        post_val = int(n_post) if n_post is not None else max(0, int(round(max(s0, s1) - focal)))
+        pre_val = max(0, min(100, pre_val))
+        post_val = max(0, min(100, post_val))
+        if (
+            self.settings.get("n_lines_pre") != pre_val
+            or self.settings.get("n_lines_post") != post_val
+        ):
+            self.set_settings({"n_lines_pre": pre_val, "n_lines_post": post_val}, update_spinners=True)
 
     def is_view_culled(self) -> bool:
         try:

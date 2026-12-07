@@ -165,9 +165,37 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
         self.chk_sync_visuals = QCheckBox("🔗 Sync Visuals", self)
         self.chk_sync_visuals.setChecked(True)
         self.chk_sync_visuals.setToolTip(
-            "Synchronize visual settings (scale mode, color scale, trace scale, X range) across views in this container."
+            "Synchronize visual settings (scale mode, color scale, trace scale, X/Y/Stim viewport) across views in this container."
         )
         self.control_bar.addWidget(self.chk_sync_visuals)
+
+        # Shared Viewport (X / Y / Stims + Unit Reference) popup button
+        from PySide6.QtWidgets import QWidgetAction
+        from .shared_viewport import SharedViewportControlWidget
+
+        self.btn_viewport_sync = QToolButton(self)
+        self.btn_viewport_sync.setText("🧭 Viewport ▾")
+        self.btn_viewport_sync.setPopupMode(QToolButton.InstantPopup)
+        self.btn_viewport_sync.setToolTip(
+            "Configure shared X / Y / stimulation range and unit-referenced bounds for views in this container."
+        )
+        vp_menu = QMenu(self.btn_viewport_sync)
+        vp_action = QWidgetAction(vp_menu)
+        self.viewport_control = SharedViewportControlWidget(vp_menu, state=state)
+        self.viewport_control.configChanged.connect(self._on_container_viewport_config_changed)
+        vp_action.setDefaultWidget(self.viewport_control)
+        vp_menu.addAction(vp_action)
+        self.btn_viewport_sync.setMenu(vp_menu)
+        self.control_bar.addWidget(self.btn_viewport_sync)
+
+        # Quick 1-click Lock / Unlock toggle for unit-referenced viewport
+        self.btn_unit_lock = QPushButton("🔓 Unit Lock", self)
+        self.btn_unit_lock.setCheckable(True)
+        self.btn_unit_lock.setToolTip(
+            "Lock/unlock axes to the referenced unit's bounds (configure details under Viewport ▾)."
+        )
+        self.btn_unit_lock.toggled.connect(self._on_quick_unit_lock_toggled)
+        self.control_bar.addWidget(self.btn_unit_lock)
 
         self.addToolBar(Qt.TopToolBarArea, self.control_bar)
 
@@ -407,6 +435,32 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
         # the GUI-side throttle keeps child syncing rate-limited.
         self._unregister_live_frames()
         self._register_live_frames(state, lambda stimno: self._on_new_sweep(stimno))
+
+        if hasattr(self, "viewport_control"):
+            self.viewport_control.refresh_units(child_state)
+            if self.view_state is not None and hasattr(self.view_state, "get_viewport_sync"):
+                self._sync_viewport_controls_from_state(self.view_state.get_viewport_sync())
+        if self.view_state is not None and hasattr(self.view_state, "onContainerVisualSettingsChanged"):
+            try:
+                self.view_state.onContainerVisualSettingsChanged.connect(
+                    self._on_container_visual_settings_updated
+                )
+                self._connections.append(
+                    (
+                        self.view_state.onContainerVisualSettingsChanged,
+                        self._on_container_visual_settings_updated,
+                    )
+                )
+            except Exception:
+                pass
+        if state is not None and hasattr(state, "onUnitGroupChange"):
+            try:
+                state.onUnitGroupChange.connect(self._on_units_changed_for_viewport)
+                self._connections.append(
+                    (state.onUnitGroupChange, self._on_units_changed_for_viewport)
+                )
+            except Exception:
+                pass
 
         if child_state is not None and hasattr(child_state, "onFollowLiveChanged"):
             child_state.onFollowLiveChanged.connect(self._sync_follow_events_checkbox)
@@ -661,6 +715,41 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
                 child.channel_bar.bind_to_channels(self.channel_bar.get_selected_channels())
             child.channel_bar.chk_multichannel.setChecked(self.channel_bar.is_multichannel())
 
+    def _sync_viewport_controls_from_state(self, spec: Optional[Dict[str, Any]]):
+        if not isinstance(spec, dict):
+            return
+        if hasattr(self, "viewport_control"):
+            self.viewport_control.set_config(spec)
+        if hasattr(self, "btn_unit_lock"):
+            locked = bool(spec.get("unit_ref_locked", False))
+            with QSignalBlocker(self.btn_unit_lock):
+                self.btn_unit_lock.setChecked(locked)
+            if locked:
+                self.btn_unit_lock.setText("🔒 Unit Locked")
+                self.btn_unit_lock.setStyleSheet(
+                    "QPushButton { background-color: #d97706; color: white; font-weight: bold; padding: 2px 6px; }"
+                )
+            else:
+                self.btn_unit_lock.setText("🔓 Unit Lock")
+                self.btn_unit_lock.setStyleSheet("")
+
+    def _on_container_viewport_config_changed(self, cfg: Dict[str, Any]):
+        if self.view_state is not None and hasattr(self.view_state, "update_viewport_sync"):
+            self.view_state.update_viewport_sync(**cfg)
+
+    def _on_quick_unit_lock_toggled(self, checked: bool):
+        if self.view_state is not None and hasattr(self.view_state, "update_viewport_sync"):
+            self.view_state.update_viewport_sync(unit_ref_locked=bool(checked))
+
+    def _on_container_visual_settings_updated(self, settings: Dict[str, Any]):
+        if isinstance(settings, dict) and isinstance(settings.get("viewport_sync"), dict):
+            self._sync_viewport_controls_from_state(settings["viewport_sync"])
+
+    def _on_units_changed_for_viewport(self, *_args):
+        if hasattr(self, "viewport_control"):
+            child_state = self.view_state if self.view_state is not None else self.state
+            self.viewport_control.refresh_units(child_state)
+
     def broadcast_visual_settings(self, **kwargs):
         """Update container visual settings and apply them to all child views."""
         clean_kwargs = {k: v for k, v in kwargs.items() if v is not None}
@@ -686,6 +775,11 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
             c_sett = child.get_settings() if hasattr(child, "get_settings") else {}
             children_settings.append({"class": c_cls, "settings": c_sett})
 
+        vp_sync = (
+            self.view_state.get_viewport_sync()
+            if self.view_state is not None and hasattr(self.view_state, "get_viewport_sync")
+            else None
+        )
         return {
             "channel_bar": self.channel_bar.get_settings(),
             "orientation": self._current_orientation,
@@ -693,6 +787,7 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
             "follow_live": self.is_following_live(),
             "follow_live_events": self.is_following_live_events(),
             "sync_visuals": self.chk_sync_visuals.isChecked(),
+            "viewport_sync": vp_sync,
             "children": children_settings,
         }
 
@@ -710,6 +805,9 @@ class ChannelGroupContainerView(LiveFrameConsumerMixin, QMainWindow):
             self.set_follow_live_events(bool(values["follow_live_events"]))
         if "sync_visuals" in values:
             self.chk_sync_visuals.setChecked(bool(values["sync_visuals"]))
+        if "viewport_sync" in values and isinstance(values["viewport_sync"], dict):
+            if self.view_state is not None and hasattr(self.view_state, "update_viewport_sync"):
+                self.view_state.update_viewport_sync(**values["viewport_sync"])
         if "children" in values:
             for c_info in values["children"]:
                 child = self.add_view_by_key(c_info.get("class", ""))

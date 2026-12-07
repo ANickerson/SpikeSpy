@@ -26,6 +26,8 @@ class ContainerViewerState(QObject):
         self._base_connections = []
         self._stimno = int(getattr(base, "stimno", 0) or 0)
         self._follow_live = bool(getattr(base, "follow_live", True))
+        from .shared_viewport import default_viewport_sync
+
         self.visual_settings: Dict[str, Any] = {
             "x_range": None,
             "y_range": None,
@@ -34,6 +36,7 @@ class ContainerViewerState(QObject):
             "trace_scale": 1.0,
             "show_track_window": True,
             "show_template": True,
+            "viewport_sync": default_viewport_sync(),
         }
         self._connect_base()
 
@@ -93,13 +96,37 @@ class ContainerViewerState(QObject):
     # Local visual settings
     # ------------------------------------------------------------------
     def get_visual_settings(self) -> Dict[str, Any]:
-        return dict(self.visual_settings)
+        out = dict(self.visual_settings)
+        if isinstance(out.get("viewport_sync"), dict):
+            out["viewport_sync"] = dict(out["viewport_sync"])
+        return out
 
     def update_visual_settings(self, **kwargs) -> Dict[str, Any]:
+        if "viewport_sync" in kwargs and isinstance(kwargs["viewport_sync"], dict):
+            from .shared_viewport import normalize_viewport_sync
+
+            merged_vp = normalize_viewport_sync(self.visual_settings.get("viewport_sync"))
+            merged_vp.update(kwargs["viewport_sync"])
+            kwargs = dict(kwargs)
+            kwargs["viewport_sync"] = normalize_viewport_sync(merged_vp)
         self.visual_settings.update(kwargs)
-        updated = dict(self.visual_settings)
+        updated = self.get_visual_settings()
         self.onContainerVisualSettingsChanged.emit(updated)
         return updated
+
+    def get_viewport_sync(self) -> Dict[str, Any]:
+        from .shared_viewport import normalize_viewport_sync
+
+        return normalize_viewport_sync(self.visual_settings.get("viewport_sync"))
+
+    def update_viewport_sync(self, **kwargs) -> Dict[str, Any]:
+        from .shared_viewport import normalize_viewport_sync
+
+        cur = self.get_viewport_sync()
+        cur.update(kwargs)
+        norm = normalize_viewport_sync(cur)
+        self.update_visual_settings(viewport_sync=norm)
+        return norm
 
     # ------------------------------------------------------------------
     # Local stimulus index / follow mode
@@ -138,6 +165,9 @@ class ContainerViewerState(QObject):
         self._stimno = new_stim
         if emit:
             self.onStimNoChange.emit(new_stim)
+            vp = self.visual_settings.get("viewport_sync")
+            if isinstance(vp, dict) and vp.get("unit_ref_locked"):
+                self.onContainerVisualSettingsChanged.emit(self.get_visual_settings())
 
     def setStimNo(self, stimno: int, user_set: bool = True):
         # Manual navigation pauses following for this container only.

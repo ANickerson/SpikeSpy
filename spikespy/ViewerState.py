@@ -769,6 +769,8 @@ class ViewerState(QObject):
 
     @staticmethod
     def _default_visual_settings() -> Dict[str, Any]:
+        from .shared_viewport import default_viewport_sync
+
         return {
             "x_range": None,
             "y_range": None,
@@ -777,6 +779,7 @@ class ViewerState(QObject):
             "trace_scale": 1.0,
             "show_track_window": True,
             "show_template": True,
+            "viewport_sync": default_viewport_sync(),
         }
 
     def __init__(self, parent=None, segment=None, spike_groups=None):
@@ -1626,10 +1629,36 @@ class ViewerState(QObject):
         vis = self.shared_channel_sets[set_name].setdefault(
             "visual_settings", self._default_visual_settings()
         )
+        if "viewport_sync" in kwargs and isinstance(kwargs["viewport_sync"], dict):
+            from .shared_viewport import normalize_viewport_sync
+
+            merged_vp = normalize_viewport_sync(vis.get("viewport_sync"))
+            merged_vp.update(kwargs["viewport_sync"])
+            kwargs = dict(kwargs)
+            kwargs["viewport_sync"] = normalize_viewport_sync(merged_vp)
         vis.update(kwargs)
         updated = dict(vis)
+        if isinstance(updated.get("viewport_sync"), dict):
+            updated["viewport_sync"] = dict(updated["viewport_sync"])
         self.onSharedVisualSettingsChanged.emit(set_name, updated)
         return updated
+
+    def get_shared_viewport_sync(self, set_name: str = "Shared Group A") -> Dict[str, Any]:
+        """Return normalized viewport sync settings for ``set_name``."""
+        from .shared_viewport import normalize_viewport_sync
+
+        vis = self.get_shared_visual_settings(set_name)
+        return normalize_viewport_sync(vis.get("viewport_sync"))
+
+    def update_shared_viewport_sync(self, set_name: str, **kwargs) -> Dict[str, Any]:
+        """Update viewport sync settings for ``set_name`` and broadcast to linked views."""
+        from .shared_viewport import normalize_viewport_sync
+
+        cur = self.get_shared_viewport_sync(set_name)
+        cur.update(kwargs)
+        norm = normalize_viewport_sync(cur)
+        self.update_shared_visual_settings(set_name, viewport_sync=norm)
+        return norm
 
     def add_protocol_marker(
         self,

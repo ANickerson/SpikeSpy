@@ -299,8 +299,69 @@ class UnitPGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
             self._connect_state(
                 self.state.onCandidatesChanged, self._on_candidate_change
             )
+        if hasattr(self.state, "onContainerVisualSettingsChanged"):
+            self._connect_state(
+                self.state.onContainerVisualSettingsChanged,
+                self._on_container_visual_settings_changed,
+            )
+        if hasattr(self.state, "onSharedVisualSettingsChanged"):
+            self._connect_state(
+                self.state.onSharedVisualSettingsChanged,
+                self._on_shared_visual_settings_changed,
+            )
 
         self.update_all()
+
+    def _on_container_visual_settings_changed(self, settings: Dict):
+        if isinstance(settings, dict):
+            self.apply_shared_visual_settings(settings)
+
+    def _on_shared_visual_settings_changed(self, *args):
+        set_name = None
+        settings = None
+        if len(args) == 1:
+            if isinstance(args[0], dict):
+                settings = args[0]
+            elif isinstance(args[0], str):
+                set_name = args[0]
+        elif len(args) >= 2:
+            set_name = args[0]
+            if isinstance(args[1], dict):
+                settings = args[1]
+
+        bound_set = (
+            self.channel_bar.get_bound_shared_set()
+            if hasattr(self, "channel_bar")
+            and self.channel_bar is not None
+            and hasattr(self.channel_bar, "get_bound_shared_set")
+            else None
+        )
+        if set_name is not None and set_name != bound_set:
+            return
+        if settings is None and self.state is not None and set_name is not None:
+            if hasattr(self.state, "get_shared_visual_settings"):
+                settings = self.state.get_shared_visual_settings(set_name)
+        if isinstance(settings, dict):
+            self.apply_shared_visual_settings(settings)
+
+    def apply_shared_visual_settings(self, settings: Dict):
+        if not isinstance(settings, dict):
+            return
+        if "viewport_sync" in settings and settings["viewport_sync"] is not None:
+            self.apply_viewport_sync(settings)
+
+    def _viewport_get_y_range_amp(self):
+        if getattr(self, "main_plot", None) is None:
+            return None
+        _, (y0, y1) = self.main_plot.viewRange()
+        return (min(float(y0), float(y1)), max(float(y0), float(y1)))
+
+    def _viewport_set_y_range_amp(self, y0: float, y1: float) -> None:
+        if getattr(self, "main_plot", None) is None:
+            return
+        lo, hi = min(float(y0), float(y1)), max(float(y0), float(y1))
+        if lo < hi:
+            self.main_plot.setYRange(lo, hi, padding=0)
 
     @Slot()
     @Slot(int)

@@ -47,6 +47,16 @@ class PGNavigationMixin:
         state.onNavModeChanged.connect(self._on_state_nav_mode_changed)
         self._nav_state_conn = (state.onNavModeChanged, self._on_state_nav_mode_changed)
 
+        self._viewport_state_conns = []
+        for sig_name in ("onStimNoChange", "onUnitGroupChange", "onNewSpikeEvents"):
+            sig = getattr(state, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self._on_viewport_unit_context_changed)
+                    self._viewport_state_conns.append((sig, self._on_viewport_unit_context_changed))
+                except Exception:
+                    pass
+
         if isinstance(self, QObject) and not getattr(self, "_nav_destroy_hooked", False):
             self._nav_destroy_hooked = True
             try:
@@ -66,6 +76,12 @@ class PGNavigationMixin:
             except Exception:
                 pass
             self._nav_state_conn = None
+        for sig, slot in list(getattr(self, "_viewport_state_conns", []) or []):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        self._viewport_state_conns = []
 
     def _on_state_nav_mode_changed(self, mode: str):
         try:
@@ -156,12 +172,48 @@ class PGNavigationMixin:
         plots = self.get_nav_plots()
         return plots[0] if plots else None
 
+    @staticmethod
+    def _enable_always_on_axis_navigation(vb: pg.ViewBox) -> None:
+        """
+        Allow single-axis wheel zoom and drag pan forwarded from AxisItem
+        regardless of the active navigation mode (even when mouseEnabled is False).
+        """
+        if getattr(vb, "_always_on_axis_nav_installed", False):
+            return
+        vb._always_on_axis_nav_installed = True
+
+        orig_wheel = vb.wheelEvent
+        orig_drag = vb.mouseDragEvent
+
+        def _run_with_axis_enabled(orig_fn, ev, axis=None):
+            if axis in (0, 1):
+                prev = list(vb.state["mouseEnabled"])
+                if not prev[axis]:
+                    temp_enabled = [axis == 0, axis == 1]
+                    vb.state["mouseEnabled"] = temp_enabled
+                    try:
+                        return orig_fn(ev, axis=axis)
+                    finally:
+                        if vb.state["mouseEnabled"] is temp_enabled:
+                            vb.state["mouseEnabled"] = prev
+            return orig_fn(ev, axis=axis)
+
+        def _wheel_event(ev, axis=None):
+            return _run_with_axis_enabled(orig_wheel, ev, axis=axis)
+
+        def _mouse_drag_event(ev, axis=None):
+            return _run_with_axis_enabled(orig_drag, ev, axis=axis)
+
+        vb.wheelEvent = _wheel_event
+        vb.mouseDragEvent = _mouse_drag_event
+
     def _apply_nav_mode_to_plots(self):
         """Apply the current self.nav_mode to all PlotItem ViewBoxes managed by this view."""
         mode = getattr(self, "nav_mode", "")
         for p in self.get_nav_plots():
             if hasattr(p, "vb") and p.vb is not None:
                 vb = p.vb
+                self._enable_always_on_axis_navigation(vb)
                 if mode == "pan":
                     vb.setMouseMode(pg.ViewBox.PanMode)
                     vb.setMouseEnabled(x=True, y=True)
@@ -180,6 +232,185 @@ class PGNavigationMixin:
                     if hasattr(vb, "rbScaleBox") and vb.rbScaleBox is not None:
                         vb.rbScaleBox.hide()
                     vb.setCursor(Qt.ArrowCursor)
+        primary = self.get_primary_nav_plot()
+        if primary is not None and hasattr(primary, "vb") and primary.vb is not None:
+            self._hook_viewport_sync_vb(primary.vb)
+
+    # ------------------------------------------------------------------
+    # Shared Viewport Sync (X / Y / Stims + Unit-Referenced Lock)
+    # ------------------------------------------------------------------
+    def _hook_viewport_sync_vb(self, vb: pg.ViewBox) -> None:
+        if getattr(vb, "_viewport_sync_hooked_view", None) is self:
+            return
+        vb._viewport_sync_hooked_view = self
+        try:
+            vb.sigRangeChangedManually.connect(self._on_viewport_range_changed_manually)
+        except Exception:
+            pass
+
+    def _get_active_viewport_sync_context(self) -> Tuple[Optional[str], Optional[str], Optional[dict]]:
+        """Return ``(scope, key, spec)`` where scope is ``'container'`` or ``'shared_set'``."""
+        state = getattr(self, "state", None)
+        if state is None:
+            return (None, None, None)
+
+        if hasattr(state, "get_viewport_sync"):
+            # ContainerViewerState: respect container's chk_sync_visuals if present
+            parent_w = self.parentWidget() if hasattr(self, "parentWidget") else None
+            while parent_w is not None:
+                if hasattr(parent_w, "chk_sync_visuals"):
+                    if not parent_w.chk_sync_visuals.isChecked():
+                        return (None, None, None)
+                    break
+                parent_w = parent_w.parentWidget() if hasattr(parent_w, "parentWidget") else None
+            return ("container", None, state.get_viewport_sync())
+
+        cb = getattr(self, "channel_bar", None)
+        if cb is not None and hasattr(cb, "get_bound_shared_set"):
+            bound_set = cb.get_bound_shared_set()
+            if bound_set and hasattr(state, "get_shared_viewport_sync"):
+                return ("shared_set", bound_set, state.get_shared_viewport_sync(bound_set))
+
+        return (None, None, None)
+
+    def _viewport_get_x_range_ms(self) -> Optional[Tuple[float, float]]:
+        return None
+
+    def _viewport_set_x_range_ms(self, x0_ms: float, x1_ms: float) -> None:
+        pass
+
+    def _viewport_get_y_range_amp(self) -> Optional[Tuple[float, float]]:
+        return None
+
+    def _viewport_set_y_range_amp(self, y0: float, y1: float) -> None:
+        pass
+
+    def _viewport_get_stim_range(self) -> Optional[Tuple[float, float]]:
+        return None
+
+    def _viewport_set_stim_range(
+        self,
+        s0: float,
+        s1: float,
+        n_pre: Optional[int] = None,
+        n_post: Optional[int] = None,
+    ) -> None:
+        pass
+
+    def _viewport_channels(self) -> Optional[List[str]]:
+        cb = getattr(self, "channel_bar", None)
+        if cb is not None and hasattr(cb, "get_selected_channels"):
+            try:
+                chans = cb.get_selected_channels()
+                if chans:
+                    return list(chans)
+            except Exception:
+                pass
+        return None
+
+    def apply_viewport_sync(self, settings_or_spec: Optional[dict]) -> None:
+        """Apply canonical shared viewport bounds (and/or unit-referenced bounds) to this view."""
+        if not isinstance(settings_or_spec, dict):
+            return
+        if getattr(self, "_applying_viewport_sync", False):
+            return
+        spec = (
+            settings_or_spec.get("viewport_sync")
+            if "viewport_sync" in settings_or_spec
+            else settings_or_spec
+        )
+        if not isinstance(spec, dict):
+            return
+
+        from .shared_viewport import resolve_effective_viewport
+
+        state = getattr(self, "state", None)
+        eff = resolve_effective_viewport(
+            state,
+            spec,
+            focal_stimno=int(getattr(state, "stimno", 0) or 0) if state is not None else 0,
+            channels=self._viewport_channels(),
+        )
+
+        self._applying_viewport_sync = True
+        try:
+            if eff["apply_x"] and eff["x_range_ms"] is not None:
+                x0, x1 = eff["x_range_ms"]
+                if x0 < x1:
+                    self._viewport_set_x_range_ms(x0, x1)
+            if eff["apply_y"] and eff["y_range"] is not None:
+                y0, y1 = eff["y_range"]
+                if y0 < y1:
+                    self._viewport_set_y_range_amp(y0, y1)
+            if eff["apply_stims"] and eff["stim_range"] is not None:
+                s0, s1 = eff["stim_range"]
+                self._viewport_set_stim_range(
+                    s0, s1, eff.get("n_stims_pre"), eff.get("n_stims_post")
+                )
+        finally:
+            self._applying_viewport_sync = False
+
+    def _on_viewport_unit_context_changed(self, *_args) -> None:
+        try:
+            _scope, _key, spec = self._get_active_viewport_sync_context()
+            if spec and spec.get("unit_ref_locked"):
+                self.apply_viewport_sync(spec)
+        except RuntimeError:
+            self._disconnect_nav_state()
+
+    def _on_viewport_range_changed_manually(self, mask) -> None:
+        if getattr(self, "_applying_viewport_sync", False):
+            return
+        scope, key, spec = self._get_active_viewport_sync_context()
+        if scope is None or not isinstance(spec, dict):
+            return
+
+        x_changed = bool(mask[0]) if isinstance(mask, (list, tuple)) and len(mask) >= 1 else True
+        y_changed = bool(mask[1]) if isinstance(mask, (list, tuple)) and len(mask) >= 2 else True
+
+        # If locked to a unit, snap locked axes back rather than detaching.
+        if spec.get("unit_ref_locked"):
+            self.apply_viewport_sync(spec)
+            return
+
+        updates: dict = {}
+        if spec.get("sync_x") and x_changed:
+            xr = self._viewport_get_x_range_ms()
+            if xr is not None and xr[0] < xr[1]:
+                updates["x_range_ms"] = xr
+
+        if spec.get("sync_y") and y_changed:
+            yr = self._viewport_get_y_range_amp()
+            if yr is not None and yr[0] < yr[1]:
+                updates["y_range"] = yr
+
+        if spec.get("sync_stims") and y_changed:
+            sr = self._viewport_get_stim_range()
+            if sr is not None and sr[0] <= sr[1]:
+                updates["stim_range"] = sr
+                focal = int(getattr(self.state, "stimno", 0) or 0)
+                updates["n_stims_pre"] = max(0, int(round(focal - sr[0])))
+                updates["n_stims_post"] = max(0, int(round(sr[1] - focal)))
+
+        if not updates:
+            return
+
+        self._applying_viewport_sync = True
+        try:
+            if scope == "container" and hasattr(self.state, "update_viewport_sync"):
+                self.state.update_viewport_sync(**updates)
+            elif scope == "shared_set" and key and hasattr(self.state, "update_shared_viewport_sync"):
+                self.state.update_shared_viewport_sync(key, **updates)
+        finally:
+            self._applying_viewport_sync = False
+
+    def unlock_unit_viewport(self) -> None:
+        """Unlock unit-referenced viewport bounds on the active container or shared set."""
+        scope, key, spec = self._get_active_viewport_sync_context()
+        if scope == "container" and hasattr(self.state, "update_viewport_sync"):
+            self.state.update_viewport_sync(unit_ref_locked=False)
+        elif scope == "shared_set" and key and hasattr(self.state, "update_shared_viewport_sync"):
+            self.state.update_shared_viewport_sync(key, unit_ref_locked=False)
 
     def _apply_nav_mode(self, mode: str):
         """Apply navigation mode locally to this view without re-broadcasting to ViewerState."""

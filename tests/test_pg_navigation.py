@@ -362,3 +362,154 @@ def test_zoom_directly_to_select_exits_rect_mode_across_all_views(qtbot, synthet
     assert drifted_vb.state["mouseEnabled"] == [False, False]
 
 
+class _MockAxisWheelEvent:
+    def __init__(self, scene_pos, pos, delta=120):
+        self._scene_pos = pg.Point(scene_pos)
+        self._pos = pg.Point(pos)
+        self._delta = delta
+        self.accepted = False
+        self.ignored = False
+
+    def scenePos(self):
+        return self._scene_pos
+
+    def pos(self):
+        return self._pos
+
+    def delta(self):
+        return self._delta
+
+    def accept(self):
+        self.accepted = True
+
+    def ignore(self):
+        self.ignored = True
+
+
+class _MockAxisDragEvent:
+    def __init__(self, scene_down, pos, last_pos, button=Qt.LeftButton, finish=True):
+        self._scene_down = pg.Point(scene_down)
+        self._pos = pg.Point(pos)
+        self._last_pos = pg.Point(last_pos)
+        self._button = button
+        self._finish = finish
+        self.accepted = False
+        self.ignored = False
+
+    def buttonDownScenePos(self):
+        return self._scene_down
+
+    def buttonDownPos(self, button=None):
+        return self._last_pos
+
+    def pos(self):
+        return self._pos
+
+    def lastPos(self):
+        return self._last_pos
+
+    def button(self):
+        return self._button
+
+    def isFinish(self):
+        return self._finish
+
+    def accept(self):
+        self.accepted = True
+
+    def ignore(self):
+        self.ignored = True
+
+
+@pytest.mark.parametrize("mode", ["", "pan", "zoom"])
+def test_axis_wheel_zoom_and_drag_pan_work_in_all_modes(qtbot, synthetic_state, mode):
+    """
+    Scrolling or dragging over the X or Y axis should always zoom/pan that axis
+    regardless of navigation mode (Normal, Pan, Zoom), while leaving canvas-level
+    mouseEnabled behavior unchanged.
+    """
+    view = SingleTracePGView(state=synthetic_state)
+    qtbot.addWidget(view)
+    view.show()
+    qtbot.wait(20)
+
+    plot = view.main_plot
+    vb = plot.vb
+    x_axis = plot.getAxis("bottom")
+    y_axis = plot.getAxis("left")
+
+    view.set_nav_mode(mode)
+    expected_mouse_enabled = [False, False] if mode == "" else [True, True]
+    assert vb.state["mouseEnabled"] == expected_mouse_enabled
+
+    # Set known explicit view range
+    plot.setXRange(0.0, 100.0, padding=0)
+    plot.setYRange(-50.0, 50.0, padding=0)
+
+    # 1. Wheel zoom on X axis (bottom) changes X range only
+    # Note: AxisItem.sceneBoundingRect() includes grid lines overlapping the ViewBox,
+    # so pick a point on the actual axis strip outside vb.sceneBoundingRect().
+    vb_scene = vb.sceneBoundingRect()
+    x_before, y_before = plot.viewRange()
+    x_axis_scene = pg.Point(vb_scene.center().x(), vb_scene.bottom() + 5.0)
+    x_vb_center = vb.boundingRect().center()
+    wheel_x = _MockAxisWheelEvent(scene_pos=x_axis_scene, pos=x_vb_center, delta=120)
+    x_axis.wheelEvent(wheel_x)
+    x_after, y_after = plot.viewRange()
+    assert wheel_x.accepted
+    assert (x_after[1] - x_after[0]) < (x_before[1] - x_before[0])
+    assert np.allclose(y_after, y_before)
+    assert vb.state["mouseEnabled"] == expected_mouse_enabled
+
+    # 2. Wheel zoom on Y axis (left) changes Y range only
+    x_before, y_before = plot.viewRange()
+    y_axis_scene = pg.Point(vb_scene.left() - 5.0, vb_scene.center().y())
+    wheel_y = _MockAxisWheelEvent(scene_pos=y_axis_scene, pos=x_vb_center, delta=120)
+    y_axis.wheelEvent(wheel_y)
+    x_after, y_after = plot.viewRange()
+    assert wheel_y.accepted
+    assert (y_after[1] - y_after[0]) < (y_before[1] - y_before[0])
+    assert np.allclose(x_after, x_before)
+    assert vb.state["mouseEnabled"] == expected_mouse_enabled
+
+    # 3. Left-drag pan on X axis (bottom) shifts X range only
+    x_before, y_before = plot.viewRange()
+    drag_x = _MockAxisDragEvent(
+        scene_down=x_axis_scene,
+        pos=pg.Point(x_vb_center.x() + 40.0, x_vb_center.y()),
+        last_pos=x_vb_center,
+    )
+    x_axis.mouseDragEvent(drag_x)
+    x_after, y_after = plot.viewRange()
+    assert drag_x.accepted
+    assert not np.allclose(x_after, x_before)
+    assert np.isclose(x_after[1] - x_after[0], x_before[1] - x_before[0])
+    assert np.allclose(y_after, y_before)
+    assert vb.state["mouseEnabled"] == expected_mouse_enabled
+
+    # 4. Left-drag pan on Y axis (left) shifts Y range only
+    x_before, y_before = plot.viewRange()
+    drag_y = _MockAxisDragEvent(
+        scene_down=y_axis_scene,
+        pos=pg.Point(x_vb_center.x(), x_vb_center.y() + 40.0),
+        last_pos=x_vb_center,
+    )
+    y_axis.mouseDragEvent(drag_y)
+    x_after, y_after = plot.viewRange()
+    assert drag_y.accepted
+    assert not np.allclose(y_after, y_before)
+    assert np.isclose(y_after[1] - y_after[0], y_before[1] - y_before[0])
+    assert np.allclose(x_after, x_before)
+    assert vb.state["mouseEnabled"] == expected_mouse_enabled
+
+    # 5. In Normal mode, canvas-level wheel/drag (axis=None) must still be ignored
+    if mode == "":
+        x_before, y_before = plot.viewRange()
+        canvas_wheel = _MockAxisWheelEvent(
+            scene_pos=vb.sceneBoundingRect().center(), pos=x_vb_center, delta=120
+        )
+        vb.wheelEvent(canvas_wheel)
+        assert canvas_wheel.ignored
+        x_after, y_after = plot.viewRange()
+        assert np.allclose(x_after, x_before)
+        assert np.allclose(y_after, y_before)
