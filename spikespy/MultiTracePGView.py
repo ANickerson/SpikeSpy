@@ -4310,6 +4310,13 @@ class MultiTracePGView(LiveFrameConsumerMixin, PGNavigationMixin, QMainWindow):
                     if x0 < x1:
                         self.main_plot.setXRange(x0, x1, padding=0)
 
+            if "y_range" in settings and settings["y_range"] is not None:
+                yr = settings["y_range"]
+                if len(yr) == 2 and yr[0] is not None and yr[1] is not None:
+                    y0, y1 = float(yr[0]), float(yr[1])
+                    if y0 < y1:
+                        self.main_plot.setYRange(y0, y1, padding=0)
+
             if "viewport_sync" in settings and settings["viewport_sync"] is not None:
                 self.apply_viewport_sync(settings)
 

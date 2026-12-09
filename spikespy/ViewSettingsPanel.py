@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -68,6 +69,10 @@ class ViewSettingsPanel(QWidget):
         )
         self.is_pinned: bool = False
         self.pinned_view: Optional[QWidget] = None
+        self._nav_view_configs: Dict[int, Dict[str, Any]] = {}
+        self._nav_history: Dict[int, List] = {}
+        self._nav_history_idx: Dict[int, int] = {}
+        self._nav_restoring_history: bool = False
 
         self.setWindowTitle("View Settings")
         self.setMinimumWidth(240)
@@ -505,28 +510,6 @@ class ViewSettingsPanel(QWidget):
         mode_layout.addWidget(self.combo_mt_mode)
         layout.addLayout(mode_layout)
 
-        # Min / Max Color scale multipliers/percentiles
-        scale_form = QFormLayout()
-        self.combo_mt_scale_mode = QComboBox()
-        self.combo_mt_scale_mode.addItems(["std", "mV"])
-        self.combo_mt_scale_mode.currentTextChanged.connect(self._on_mt_scale_mode_changed)
-        scale_form.addRow("Scale Mode:", self.combo_mt_scale_mode)
-
-        self.spin_mt_lower = QDoubleSpinBox()
-        self.spin_mt_lower.setRange(0.0, 100.0)
-        self.spin_mt_lower.setValue(0.5)
-        self.spin_mt_lower.setSingleStep(0.1)
-        self.spin_mt_lower.valueChanged.connect(self._on_mt_percentiles_changed)
-        scale_form.addRow("Min Scale:", self.spin_mt_lower)
-
-        self.spin_mt_upper = QDoubleSpinBox()
-        self.spin_mt_upper.setRange(0.0, 100.0)
-        self.spin_mt_upper.setValue(2.0)
-        self.spin_mt_upper.setSingleStep(0.1)
-        self.spin_mt_upper.valueChanged.connect(self._on_mt_percentiles_changed)
-        scale_form.addRow("Max Scale:", self.spin_mt_upper)
-        layout.addLayout(scale_form)
-
         # Stimulus and Unit checkboxes
         self.chk_mt_lock_stim = QCheckBox("Lock to Stimulus Sweep")
         self.chk_mt_lock_stim.toggled.connect(self._on_mt_lock_stim_toggled)
@@ -577,13 +560,6 @@ class ViewSettingsPanel(QWidget):
         layout.addWidget(self.chk_st_conv)
 
         form = QFormLayout()
-        self.spin_st_spacing = QDoubleSpinBox()
-        self.spin_st_spacing.setRange(0.0, 1000.0)
-        self.spin_st_spacing.setValue(1.0)
-        self.spin_st_spacing.setSingleStep(0.2)
-        self.spin_st_spacing.valueChanged.connect(self._on_st_spacing_changed)
-        form.addRow("Channel Spacing:", self.spin_st_spacing)
-
         self.spin_st_maxima = QSpinBox()
         self.spin_st_maxima.setRange(1, 500)
         self.spin_st_maxima.setValue(1)
@@ -597,24 +573,12 @@ class ViewSettingsPanel(QWidget):
         grp = QGroupBox("MultiTraceFixed Configuration")
         layout = QFormLayout(grp)
 
-        self.combo_fix_scale_mode = QComboBox()
-        self.combo_fix_scale_mode.addItems(["mV", "std"])
-        self.combo_fix_scale_mode.currentTextChanged.connect(self._on_fix_scale_mode_changed)
-        layout.addRow("Scale Mode:", self.combo_fix_scale_mode)
-
         self.combo_fix_axis_mode = QComboBox()
         self.combo_fix_axis_mode.addItems(["Sweep", "Time"])
         self.combo_fix_axis_mode.currentIndexChanged.connect(
             self._on_fix_axis_mode_changed
         )
         layout.addRow("Y-Axis Mode:", self.combo_fix_axis_mode)
-
-        self.spin_fix_scale = QDoubleSpinBox()
-        self.spin_fix_scale.setRange(0.001, 100.0)
-        self.spin_fix_scale.setValue(1.0)
-        self.spin_fix_scale.setSingleStep(0.1)
-        self.spin_fix_scale.valueChanged.connect(self._on_fix_scale_changed)
-        layout.addRow("Trace Amplitude Scale:", self.spin_fix_scale)
 
         self.spin_fix_pre = QSpinBox()
         self.spin_fix_pre.setRange(0, 100)
@@ -664,10 +628,10 @@ class ViewSettingsPanel(QWidget):
         return grp
 
     def _create_navigation_group(self) -> QGroupBox:
-        grp = QGroupBox("Plot Navigation & Limits")
+        grp = QGroupBox("Plot Navigation, Limits & Scaling")
         layout = QVBoxLayout(grp)
 
-        # Mode row: Normal, Pan, Zoom, Reset
+        # Mode row: Normal, Pan, Zoom, Back, Forward, Reset
         mode_box = QHBoxLayout()
         mode_box.addWidget(QLabel("Mode:"))
 
@@ -686,6 +650,16 @@ class ViewSettingsPanel(QWidget):
         self.btn_nav_zoom.setCheckable(True)
         self.btn_nav_zoom.setToolTip("Zoom to rectangle (drag with left mouse)")
 
+        self.btn_nav_back = QToolButton()
+        self.btn_nav_back.setText("◀")
+        self.btn_nav_back.setEnabled(False)
+        self.btn_nav_back.setToolTip("Previous view range (zoom back)")
+
+        self.btn_nav_forward = QToolButton()
+        self.btn_nav_forward.setText("▶")
+        self.btn_nav_forward.setEnabled(False)
+        self.btn_nav_forward.setToolTip("Next view range (zoom forward)")
+
         self.btn_nav_reset = QPushButton("Reset")
         self.btn_nav_reset.setToolTip("Reset view range to default limits")
 
@@ -698,27 +672,53 @@ class ViewSettingsPanel(QWidget):
         mode_box.addWidget(self.btn_nav_normal)
         mode_box.addWidget(self.btn_nav_pan)
         mode_box.addWidget(self.btn_nav_zoom)
+        mode_box.addWidget(self.btn_nav_back)
+        mode_box.addWidget(self.btn_nav_forward)
         mode_box.addWidget(self.btn_nav_reset)
         layout.addLayout(mode_box)
 
         self.btn_nav_normal.clicked.connect(lambda: self._on_nav_mode_btn_clicked(""))
         self.btn_nav_pan.clicked.connect(lambda: self._on_nav_mode_btn_clicked("pan"))
         self.btn_nav_zoom.clicked.connect(lambda: self._on_nav_mode_btn_clicked("zoom"))
+        self.btn_nav_back.clicked.connect(self._on_nav_back_clicked)
+        self.btn_nav_forward.clicked.connect(self._on_nav_forward_clicked)
         self.btn_nav_reset.clicked.connect(self._on_nav_reset_clicked)
 
-        # Range Mode: Absolute vs Diff (Center + Width/Height)
+        # Range Mode & X Units row
         range_mode_layout = QHBoxLayout()
         range_mode_layout.addWidget(QLabel("Range Mode:"))
         self.combo_range_mode = QComboBox()
-        self.combo_range_mode.addItems(["Absolute (min/max)", "Diff (center + width/height)"])
+        self.combo_range_mode.addItems([
+            "Absolute (min/max)",
+            "Diff (center + width/height)",
+            "Relative (unit & stimulus)",
+        ])
         self.combo_range_mode.currentIndexChanged.connect(self._on_range_mode_changed)
-        range_mode_layout.addWidget(self.combo_range_mode)
+        range_mode_layout.addWidget(self.combo_range_mode, 1)
         layout.addLayout(range_mode_layout)
 
-        # Manual Limits Form
-        form = QFormLayout()
+        x_unit_layout = QHBoxLayout()
+        x_unit_layout.addWidget(QLabel("X Units:"))
+        self.combo_x_unit = QComboBox()
+        self.combo_x_unit.addItem("Native (view default)", userData="native")
+        self.combo_x_unit.addItem("Milliseconds (ms)", userData="ms")
+        self.combo_x_unit.addItem("Samples", userData="samples")
+        self.combo_x_unit.addItem("Seconds (s)", userData="s")
+        self.combo_x_unit.setToolTip(
+            "Display and input units for X limits and offsets (converted automatically to/from the active plot)"
+        )
+        self.combo_x_unit.currentIndexChanged.connect(self._on_x_unit_changed)
+        x_unit_layout.addWidget(self.combo_x_unit, 1)
+        layout.addLayout(x_unit_layout)
 
-        # X Range - Absolute mode
+        # Stacked Manual Limits Forms (0=Absolute, 1=Diff, 2=Relative)
+        self.range_stack = QStackedWidget()
+
+        # --- Page 0: Absolute mode ---
+        abs_page = QWidget()
+        abs_form = QFormLayout(abs_page)
+        abs_form.setContentsMargins(0, 0, 0, 0)
+
         self.x_abs_layout = QHBoxLayout()
         self.spin_xlim_min = QDoubleSpinBox()
         self.spin_xlim_min.setRange(-1e9, 1e9)
@@ -735,8 +735,33 @@ class ViewSettingsPanel(QWidget):
         self.x_abs_layout.addWidget(self.spin_xlim_min)
         self.x_abs_layout.addWidget(QLabel("to"))
         self.x_abs_layout.addWidget(self.spin_xlim_max)
+        abs_form.addRow("X Range:", self.x_abs_layout)
 
-        # X Range - Diff mode
+        self.y_abs_layout = QHBoxLayout()
+        self.spin_ylim_min = QDoubleSpinBox()
+        self.spin_ylim_min.setRange(-1e9, 1e9)
+        self.spin_ylim_min.setDecimals(4)
+        self.spin_ylim_min.setSingleStep(1.0)
+        self.spin_ylim_min.setKeyboardTracking(False)
+
+        self.spin_ylim_max = QDoubleSpinBox()
+        self.spin_ylim_max.setRange(-1e9, 1e9)
+        self.spin_ylim_max.setDecimals(4)
+        self.spin_ylim_max.setSingleStep(1.0)
+        self.spin_ylim_max.setKeyboardTracking(False)
+
+        self.y_abs_layout.addWidget(self.spin_ylim_min)
+        self.y_abs_layout.addWidget(QLabel("to"))
+        self.y_abs_layout.addWidget(self.spin_ylim_max)
+        abs_form.addRow("Y Range:", self.y_abs_layout)
+
+        self.range_stack.addWidget(abs_page)
+
+        # --- Page 1: Diff mode ---
+        diff_page = QWidget()
+        diff_form = QFormLayout(diff_page)
+        diff_form.setContentsMargins(0, 0, 0, 0)
+
         self.x_diff_layout = QHBoxLayout()
         self.spin_x_center = QDoubleSpinBox()
         self.spin_x_center.setRange(-1e9, 1e9)
@@ -756,28 +781,8 @@ class ViewSettingsPanel(QWidget):
         self.x_diff_layout.addWidget(self.spin_x_center)
         self.x_diff_layout.addWidget(QLabel("Width:"))
         self.x_diff_layout.addWidget(self.spin_x_width)
+        diff_form.addRow("X Range:", self.x_diff_layout)
 
-        form.addRow("X Range:", self.x_abs_layout)
-
-        # Y Range - Absolute mode
-        self.y_abs_layout = QHBoxLayout()
-        self.spin_ylim_min = QDoubleSpinBox()
-        self.spin_ylim_min.setRange(-1e9, 1e9)
-        self.spin_ylim_min.setDecimals(4)
-        self.spin_ylim_min.setSingleStep(1.0)
-        self.spin_ylim_min.setKeyboardTracking(False)
-
-        self.spin_ylim_max = QDoubleSpinBox()
-        self.spin_ylim_max.setRange(-1e9, 1e9)
-        self.spin_ylim_max.setDecimals(4)
-        self.spin_ylim_max.setSingleStep(1.0)
-        self.spin_ylim_max.setKeyboardTracking(False)
-
-        self.y_abs_layout.addWidget(self.spin_ylim_min)
-        self.y_abs_layout.addWidget(QLabel("to"))
-        self.y_abs_layout.addWidget(self.spin_ylim_max)
-
-        # Y Range - Diff mode
         self.y_diff_layout = QHBoxLayout()
         self.spin_y_center = QDoubleSpinBox()
         self.spin_y_center.setRange(-1e9, 1e9)
@@ -797,21 +802,167 @@ class ViewSettingsPanel(QWidget):
         self.y_diff_layout.addWidget(self.spin_y_center)
         self.y_diff_layout.addWidget(QLabel("Height:"))
         self.y_diff_layout.addWidget(self.spin_y_height)
+        diff_form.addRow("Y Range:", self.y_diff_layout)
 
-        form.addRow("Y Range:", self.y_abs_layout)
+        self.range_stack.addWidget(diff_page)
 
-        layout.addLayout(form)
+        # --- Page 2: Relative (unit & stimulus) mode ---
+        rel_page = QWidget()
+        rel_form = QFormLayout(rel_page)
+        rel_form.setContentsMargins(0, 0, 0, 0)
+
+        self.combo_rel_unit = QComboBox()
+        self.combo_rel_unit.setToolTip(
+            "Reference unit for X offset. '(Tracked / Active Unit)' uses the currently tracked/active unit if set."
+        )
+        self.combo_rel_unit.addItem("(Tracked / Active Unit)", userData="tracked")
+        self.combo_rel_unit.addItem("(None)", userData=None)
+        rel_form.addRow("Unit:", self.combo_rel_unit)
+
+        self.combo_rel_anchor = QComboBox()
+        self.combo_rel_anchor.addItem("At Stimulus (or nearest)", userData="at_stim")
+        self.combo_rel_anchor.addItem("Most Recent Event", userData="most_recent")
+        self.combo_rel_anchor.addItem("Mean", userData="mean")
+        self.combo_rel_anchor.addItem("Min / Max (bounds)", userData="minmax")
+        self.combo_rel_anchor.setToolTip(
+            "How the unit's X anchor is computed: spike at the target stimulus, the unit's most recent event, mean latency, or min/max latency bounds."
+        )
+        rel_form.addRow("Unit Ref:", self.combo_rel_anchor)
+
+        stim_row = QHBoxLayout()
+        self.spin_rel_stim = QSpinBox()
+        self.spin_rel_stim.setRange(0, 10_000_000)
+        self.spin_rel_stim.setKeyboardTracking(False)
+        self.spin_rel_stim.setToolTip("Reference stimulus number")
+        self.spin_rel_stim.setEnabled(False)
+
+        self.chk_rel_track_stim = QCheckBox("Tracked")
+        self.chk_rel_track_stim.setChecked(True)
+        self.chk_rel_track_stim.setToolTip(
+            "Use the currently tracked/selected stimulus number if set"
+        )
+        stim_row.addWidget(self.spin_rel_stim, 1)
+        stim_row.addWidget(self.chk_rel_track_stim)
+        rel_form.addRow("Stimulus:", stim_row)
+
+        self.x_rel_layout = QHBoxLayout()
+        self.chk_rel_apply_x = QCheckBox()
+        self.chk_rel_apply_x.setChecked(True)
+        self.chk_rel_apply_x.setToolTip("Apply X offset relative to unit")
+
+        self.spin_x_rel_min = QDoubleSpinBox()
+        self.spin_x_rel_min.setRange(-1e9, 1e9)
+        self.spin_x_rel_min.setDecimals(4)
+        self.spin_x_rel_min.setSingleStep(1.0)
+        self.spin_x_rel_min.setKeyboardTracking(False)
+        self.spin_x_rel_min.setToolTip("Lower X offset relative to unit anchor")
+
+        self.spin_x_rel_max = QDoubleSpinBox()
+        self.spin_x_rel_max.setRange(-1e9, 1e9)
+        self.spin_x_rel_max.setDecimals(4)
+        self.spin_x_rel_max.setSingleStep(1.0)
+        self.spin_x_rel_max.setKeyboardTracking(False)
+        self.spin_x_rel_max.setToolTip("Upper X offset relative to unit anchor")
+
+        self.chk_rel_sym_x = QCheckBox("±")
+        self.chk_rel_sym_x.setChecked(False)
+        self.chk_rel_sym_x.setToolTip("Keep X offset symmetric (-max to +max)")
+
+        self.x_rel_layout.addWidget(self.chk_rel_apply_x)
+        self.x_rel_layout.addWidget(self.spin_x_rel_min, 1)
+        self.x_rel_layout.addWidget(QLabel("to"))
+        self.x_rel_layout.addWidget(self.spin_x_rel_max, 1)
+        self.x_rel_layout.addWidget(self.chk_rel_sym_x)
+        rel_form.addRow("X Offset:", self.x_rel_layout)
+
+        self.y_rel_layout = QHBoxLayout()
+        self.chk_rel_apply_y = QCheckBox()
+        self.chk_rel_apply_y.setChecked(True)
+        self.chk_rel_apply_y.setToolTip("Apply Y offset relative to stimulus")
+
+        self.spin_y_rel_min = QDoubleSpinBox()
+        self.spin_y_rel_min.setRange(-1e9, 1e9)
+        self.spin_y_rel_min.setDecimals(4)
+        self.spin_y_rel_min.setSingleStep(1.0)
+        self.spin_y_rel_min.setKeyboardTracking(False)
+        self.spin_y_rel_min.setToolTip("Lower Y offset relative to stimulus number")
+
+        self.spin_y_rel_max = QDoubleSpinBox()
+        self.spin_y_rel_max.setRange(-1e9, 1e9)
+        self.spin_y_rel_max.setDecimals(4)
+        self.spin_y_rel_max.setSingleStep(1.0)
+        self.spin_y_rel_max.setKeyboardTracking(False)
+        self.spin_y_rel_max.setToolTip("Upper Y offset relative to stimulus number")
+
+        self.chk_rel_sym_y = QCheckBox("±")
+        self.chk_rel_sym_y.setChecked(False)
+        self.chk_rel_sym_y.setToolTip("Keep Y offset symmetric (-max to +max)")
+
+        self.y_rel_layout.addWidget(self.chk_rel_apply_y)
+        self.y_rel_layout.addWidget(self.spin_y_rel_min, 1)
+        self.y_rel_layout.addWidget(QLabel("to"))
+        self.y_rel_layout.addWidget(self.spin_y_rel_max, 1)
+        self.y_rel_layout.addWidget(self.chk_rel_sym_y)
+        rel_form.addRow("Y Offset:", self.y_rel_layout)
+
+        # Quick presets row
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(3)
+        self.btn_preset_2ms = QPushButton("±2ms")
+        self.btn_preset_2ms.setToolTip("Set X offset to ±2 ms around unit anchor")
+        self.btn_preset_5ms = QPushButton("±5ms")
+        self.btn_preset_5ms.setToolTip("Set X offset to ±5 ms around unit anchor")
+        self.btn_preset_10ms = QPushButton("±10ms")
+        self.btn_preset_10ms.setToolTip("Set X offset to ±10 ms around unit anchor")
+        self.btn_preset_20sw = QPushButton("±20sw")
+        self.btn_preset_20sw.setToolTip("Set Y offset to ±20 sweeps around stimulus")
+        self.btn_fit_unit = QPushButton("Fit Unit")
+        self.btn_fit_unit.setToolTip("Fit view to the selected/tracked unit's full latency and sweep extent")
+        for b in (
+            self.btn_preset_2ms,
+            self.btn_preset_5ms,
+            self.btn_preset_10ms,
+            self.btn_preset_20sw,
+            self.btn_fit_unit,
+        ):
+            b.setStyleSheet("padding: 2px 4px; font-size: 11px;")
+            preset_row.addWidget(b)
+        rel_form.addRow("Presets:", preset_row)
+
+        self.chk_rel_follow = QCheckBox("Auto-follow tracked unit / stimulus")
+        self.chk_rel_follow.setChecked(False)
+        self.chk_rel_follow.setToolTip(
+            "Automatically re-apply relative limits when the tracked unit or stimulus changes"
+        )
+        rel_form.addRow(self.chk_rel_follow)
+
+        self.lbl_rel_ref = QLabel("Ref: X=0, Y=0")
+        self.lbl_rel_ref.setStyleSheet("color: #666; font-size: 11px;")
+        self.lbl_rel_ref.setWordWrap(True)
+        rel_form.addRow(self.lbl_rel_ref)
+
+        self.range_stack.addWidget(rel_page)
+        layout.addWidget(self.range_stack)
 
         # Action Buttons
         btn_action_layout = QHBoxLayout()
         self.btn_apply_limits = QPushButton("Apply Limits")
         self.btn_apply_limits.clicked.connect(self._on_apply_limits_clicked)
-        btn_action_layout.addWidget(self.btn_apply_limits)
+        btn_action_layout.addWidget(self.btn_apply_limits, 1)
 
-        self.btn_auto_limits = QPushButton("Auto Range")
-        self.btn_auto_limits.clicked.connect(self._on_auto_limits_clicked)
-        btn_action_layout.addWidget(self.btn_auto_limits)
+        self.btn_auto_x = QPushButton("Auto X")
+        self.btn_auto_x.setToolTip("Auto-range X axis only")
+        self.btn_auto_x.clicked.connect(self._on_auto_x_clicked)
+        btn_action_layout.addWidget(self.btn_auto_x)
+
+        self.btn_auto_y = QPushButton("Auto Y")
+        self.btn_auto_y.setToolTip("Auto-range Y axis only")
+        self.btn_auto_y.clicked.connect(self._on_auto_y_clicked)
+        btn_action_layout.addWidget(self.btn_auto_y)
         layout.addLayout(btn_action_layout)
+
+        # Backwards-compatible alias for Reset / Auto Range
+        self.btn_auto_limits = self.btn_nav_reset
 
         self.spin_xlim_min.editingFinished.connect(self._on_apply_limits_clicked)
         self.spin_xlim_max.editingFinished.connect(self._on_apply_limits_clicked)
@@ -821,6 +972,94 @@ class ViewSettingsPanel(QWidget):
         self.spin_x_width.editingFinished.connect(self._on_apply_limits_clicked)
         self.spin_y_center.editingFinished.connect(self._on_apply_limits_clicked)
         self.spin_y_height.editingFinished.connect(self._on_apply_limits_clicked)
+        self.spin_x_rel_min.editingFinished.connect(self._on_apply_limits_clicked)
+        self.spin_x_rel_max.editingFinished.connect(self._on_rel_max_edited_x)
+        self.spin_y_rel_min.editingFinished.connect(self._on_apply_limits_clicked)
+        self.spin_y_rel_max.editingFinished.connect(self._on_rel_max_edited_y)
+        self.combo_rel_unit.currentIndexChanged.connect(self._on_rel_reference_changed)
+        self.combo_rel_anchor.currentIndexChanged.connect(self._on_rel_reference_changed)
+        self.spin_rel_stim.editingFinished.connect(self._on_rel_reference_changed)
+        self.chk_rel_track_stim.toggled.connect(self._on_rel_track_stim_toggled)
+        self.chk_rel_apply_x.toggled.connect(self._on_rel_apply_axis_toggled)
+        self.chk_rel_apply_y.toggled.connect(self._on_rel_apply_axis_toggled)
+        self.chk_rel_sym_x.toggled.connect(self._on_rel_sym_x_toggled)
+        self.chk_rel_sym_y.toggled.connect(self._on_rel_sym_y_toggled)
+        self.btn_preset_2ms.clicked.connect(lambda: self._apply_rel_x_preset_ms(2.0))
+        self.btn_preset_5ms.clicked.connect(lambda: self._apply_rel_x_preset_ms(5.0))
+        self.btn_preset_10ms.clicked.connect(lambda: self._apply_rel_x_preset_ms(10.0))
+        self.btn_preset_20sw.clicked.connect(lambda: self._apply_rel_y_preset_sweeps(20.0))
+        self.btn_fit_unit.clicked.connect(self._on_fit_unit_clicked)
+
+        # --- Scaling & Colour Scale sub-group (context-sensitive per active view) ---
+        self.grp_nav_scaling = QGroupBox("Scaling & Colour Scale", grp)
+        scaling_layout = QVBoxLayout(self.grp_nav_scaling)
+        scaling_layout.setContentsMargins(6, 6, 6, 6)
+        scaling_layout.setSpacing(4)
+
+        # MultiTrace colour scale (std / mV, Min / Max)
+        self.nav_mt_scaling_widget = QWidget(self.grp_nav_scaling)
+        mt_scale_form = QFormLayout(self.nav_mt_scaling_widget)
+        mt_scale_form.setContentsMargins(0, 0, 0, 0)
+
+        self.combo_mt_scale_mode = QComboBox()
+        self.combo_mt_scale_mode.addItems(["std", "mV"])
+        self.combo_mt_scale_mode.currentTextChanged.connect(self._on_mt_scale_mode_changed)
+        mt_scale_form.addRow("Scale Mode:", self.combo_mt_scale_mode)
+
+        self.spin_mt_lower = QDoubleSpinBox()
+        self.spin_mt_lower.setRange(0.0, 100.0)
+        self.spin_mt_lower.setValue(0.5)
+        self.spin_mt_lower.setSingleStep(0.1)
+        self.spin_mt_lower.valueChanged.connect(self._on_mt_percentiles_changed)
+        mt_scale_form.addRow("Colour Min:", self.spin_mt_lower)
+
+        self.spin_mt_upper = QDoubleSpinBox()
+        self.spin_mt_upper.setRange(0.0, 100.0)
+        self.spin_mt_upper.setValue(2.0)
+        self.spin_mt_upper.setSingleStep(0.1)
+        self.spin_mt_upper.valueChanged.connect(self._on_mt_percentiles_changed)
+        mt_scale_form.addRow("Colour Max:", self.spin_mt_upper)
+
+        scaling_layout.addWidget(self.nav_mt_scaling_widget)
+        self.nav_mt_scaling_widget.setVisible(False)
+
+        # MultiTraceFixed amplitude scaling
+        self.nav_fix_scaling_widget = QWidget(self.grp_nav_scaling)
+        fix_scale_form = QFormLayout(self.nav_fix_scaling_widget)
+        fix_scale_form.setContentsMargins(0, 0, 0, 0)
+
+        self.combo_fix_scale_mode = QComboBox()
+        self.combo_fix_scale_mode.addItems(["mV", "std"])
+        self.combo_fix_scale_mode.currentTextChanged.connect(self._on_fix_scale_mode_changed)
+        fix_scale_form.addRow("Scale Mode:", self.combo_fix_scale_mode)
+
+        self.spin_fix_scale = QDoubleSpinBox()
+        self.spin_fix_scale.setRange(0.001, 100.0)
+        self.spin_fix_scale.setValue(1.0)
+        self.spin_fix_scale.setSingleStep(0.1)
+        self.spin_fix_scale.valueChanged.connect(self._on_fix_scale_changed)
+        fix_scale_form.addRow("Trace Amplitude Scale:", self.spin_fix_scale)
+
+        scaling_layout.addWidget(self.nav_fix_scaling_widget)
+        self.nav_fix_scaling_widget.setVisible(False)
+
+        # SingleTrace channel spacing
+        self.nav_st_scaling_widget = QWidget(self.grp_nav_scaling)
+        st_scale_form = QFormLayout(self.nav_st_scaling_widget)
+        st_scale_form.setContentsMargins(0, 0, 0, 0)
+
+        self.spin_st_spacing = QDoubleSpinBox()
+        self.spin_st_spacing.setRange(0.0, 1000.0)
+        self.spin_st_spacing.setValue(1.0)
+        self.spin_st_spacing.setSingleStep(0.2)
+        self.spin_st_spacing.valueChanged.connect(self._on_st_spacing_changed)
+        st_scale_form.addRow("Channel Spacing:", self.spin_st_spacing)
+
+        scaling_layout.addWidget(self.nav_st_scaling_widget)
+        self.nav_st_scaling_widget.setVisible(False)
+
+        layout.addWidget(self.grp_nav_scaling)
+        self.grp_nav_scaling.setVisible(False)
 
         return grp
 
@@ -1361,6 +1600,11 @@ class ViewSettingsPanel(QWidget):
             if getattr(self, "_custom_plugin_grp", None) is not None:
                 self._custom_plugin_grp.setVisible(False)
             self.grp_navigation.setVisible(False)
+            if hasattr(self, "grp_nav_scaling"):
+                self.grp_nav_scaling.setVisible(False)
+                self.nav_mt_scaling_widget.setVisible(False)
+                self.nav_fix_scaling_widget.setVisible(False)
+                self.nav_st_scaling_widget.setVisible(False)
             self.grp_unit_selector.setVisible(in_channels)
             self.grp_active_unit_info.setVisible(in_unit)
             self.grp_streaming.setVisible(in_stream)
@@ -1380,6 +1624,7 @@ class ViewSettingsPanel(QWidget):
             hasattr(self.active_view, "get_view_range")
             and callable(getattr(self.active_view, "get_view_range"))
         ) or hasattr(self.active_view, "ax")
+        has_scaling = is_mt or is_fix or is_st
 
         self.grp_container.setVisible(in_view and has_container)
         self.grp_multitrace.setVisible(in_view and is_mt)
@@ -1391,7 +1636,12 @@ class ViewSettingsPanel(QWidget):
         self.placeholder.setVisible(in_view and not has_any_view_grp)
         self.grp_unit_selector.setVisible(in_channels)
         self.grp_active_unit_info.setVisible(in_unit)
-        self.grp_navigation.setVisible(in_nav and has_nav)
+        self.grp_navigation.setVisible(in_nav and (has_nav or has_scaling))
+        if hasattr(self, "grp_nav_scaling"):
+            self.grp_nav_scaling.setVisible(has_scaling)
+            self.nav_mt_scaling_widget.setVisible(is_mt)
+            self.nav_fix_scaling_widget.setVisible(is_fix)
+            self.nav_st_scaling_widget.setVisible(is_st)
         self.grp_streaming.setVisible(in_stream)
         if hasattr(self, "grp_channel_purpose"):
             self.grp_channel_purpose.setVisible(in_channels or in_stream)
@@ -1635,6 +1885,11 @@ class ViewSettingsPanel(QWidget):
         if hasattr(self.state, "onStimNoChange"):
             self._state_connections.append((self.state.onStimNoChange, self._sync_follow_events_checkbox))
             self.state.onStimNoChange.connect(self._sync_follow_events_checkbox)
+            self._state_connections.append((self.state.onStimNoChange, self._on_rel_state_updated))
+            self.state.onStimNoChange.connect(self._on_rel_state_updated)
+        if hasattr(self.state, "onUnitSpikeChanged"):
+            self._state_connections.append((self.state.onUnitSpikeChanged, self._on_rel_state_updated))
+            self.state.onUnitSpikeChanged.connect(self._on_rel_state_updated)
         if hasattr(self.state, "onNewSweep"):
             self._state_connections.append((self.state.onNewSweep, self._sync_follow_events_checkbox))
             self.state.onNewSweep.connect(self._sync_follow_events_checkbox)
@@ -1648,6 +1903,8 @@ class ViewSettingsPanel(QWidget):
             self._state_connections.append((self.state.onOfflineModeChanged, self._update_offline_mode_ui))
             self.state.onOfflineModeChanged.connect(self._update_offline_mode_ui)
         self._update_offline_mode_ui()
+        if hasattr(self, "combo_rel_unit"):
+            self._refresh_rel_unit_combo()
 
     def _update_offline_mode_ui(self, *args):
         offline = bool(getattr(self.state, "offline_mode", False)) if self.state is not None else False
@@ -1702,6 +1959,8 @@ class ViewSettingsPanel(QWidget):
                         break
             if not restored:
                 self.combo_unit.setCurrentIndex(0)
+        if hasattr(self, "combo_rel_unit"):
+            self._refresh_rel_unit_combo()
 
     def _resolve_active_view_bound_unit(self, view: Optional[QWidget]) -> Optional[int]:
         if view is None or not self._is_view_alive(view):
@@ -1732,6 +1991,8 @@ class ViewSettingsPanel(QWidget):
         else:
             if hasattr(self, "unit_info_widget") and self.unit_info_widget is not None:
                 self.unit_info_widget.set_target_unit(None)
+        if hasattr(self, "combo_rel_unit"):
+            self._on_rel_state_updated()
 
     def _on_unit_selection_changed(self, idx: int):
         if self._block_updates or self.active_view is None:
@@ -2249,6 +2510,9 @@ class ViewSettingsPanel(QWidget):
         if not force and self.active_view == resolved and self._is_view_alive(self.active_view):
             return
 
+        if self._is_view_alive(self.active_view) and self.active_view is not resolved:
+            self._nav_view_configs[id(self.active_view)] = self._capture_nav_config()
+
         self.active_view = resolved
         self._connect_active_state_signals(resolved)
         view = resolved
@@ -2371,6 +2635,7 @@ class ViewSettingsPanel(QWidget):
             "current_page": self._current_page,
             "is_pinned": bool(self.is_pinned),
             "pinned_view_title": pinned_title,
+            "navigation": self._capture_nav_config(),
         }
 
     def set_settings(self, s: dict):
@@ -2379,6 +2644,9 @@ class ViewSettingsPanel(QWidget):
         page = s.get("current_page")
         if page in self._VALID_PAGES:
             self.set_settings_page(page)
+        nav_cfg = s.get("navigation")
+        if isinstance(nav_cfg, dict):
+            self._apply_nav_config(nav_cfg)
         if s.get("is_pinned"):
             pinned_title = s.get("pinned_view_title") or ""
             target = None
@@ -2826,6 +3094,608 @@ class ViewSettingsPanel(QWidget):
     # ---------------------------------------------------------
     # Navigation & Limits Handlers
     # ---------------------------------------------------------
+    def _get_effective_state(self, view=None):
+        if self.state is not None:
+            return self.state
+        if view is not None:
+            return getattr(view, "state", None)
+        if self._is_view_alive(self.active_view):
+            return getattr(self.active_view, "state", None)
+        return None
+
+    def _get_active_view_range(self, view=None):
+        target = view if view is not None else self.active_view
+        if not self._is_view_alive(target):
+            return None
+        if hasattr(target, "get_view_range") and callable(
+            getattr(target, "get_view_range")
+        ):
+            (xmin, xmax), (ymin, ymax) = target.get_view_range()
+            return (float(min(xmin, xmax)), float(max(xmin, xmax))), (
+                float(min(ymin, ymax)),
+                float(max(ymin, ymax)),
+            )
+        if hasattr(target, "ax"):
+            xlim = target.ax.get_xlim()
+            ylim = target.ax.get_ylim()
+            return (float(min(xlim)), float(max(xlim))), (
+                float(min(ylim)),
+                float(max(ylim)),
+            )
+        return None
+
+    def _apply_raw_view_range(self, view, x_range=None, y_range=None):
+        if not self._is_view_alive(view):
+            return
+        if hasattr(view, "set_view_range") and callable(getattr(view, "set_view_range")):
+            view.set_view_range(x_range, y_range)
+        elif hasattr(view, "ax"):
+            if x_range is not None:
+                view.ax.set_xlim(x_range[0], x_range[1])
+            if y_range is not None:
+                view.ax.set_ylim(y_range[0], y_range[1])
+            if hasattr(view, "view") and hasattr(view.view, "draw_idle"):
+                view.view.draw_idle()
+            elif hasattr(view, "canvas") and hasattr(view.canvas, "draw_idle"):
+                view.canvas.draw_idle()
+
+    def _capture_nav_config(self) -> Dict[str, Any]:
+        if not hasattr(self, "combo_range_mode"):
+            return {}
+        return {
+            "range_mode": int(self.combo_range_mode.currentIndex()),
+            "x_unit": self.combo_x_unit.currentData() if hasattr(self, "combo_x_unit") else "native",
+            "rel_unit": self.combo_rel_unit.currentData() if hasattr(self, "combo_rel_unit") else "tracked",
+            "rel_anchor": self.combo_rel_anchor.currentData() if hasattr(self, "combo_rel_anchor") else "at_stim",
+            "rel_track_stim": bool(self.chk_rel_track_stim.isChecked()) if hasattr(self, "chk_rel_track_stim") else True,
+            "rel_stim": int(self.spin_rel_stim.value()) if hasattr(self, "spin_rel_stim") else 0,
+            "rel_follow": bool(self.chk_rel_follow.isChecked()) if hasattr(self, "chk_rel_follow") else False,
+            "rel_apply_x": bool(self.chk_rel_apply_x.isChecked()) if hasattr(self, "chk_rel_apply_x") else True,
+            "rel_apply_y": bool(self.chk_rel_apply_y.isChecked()) if hasattr(self, "chk_rel_apply_y") else True,
+            "rel_sym_x": bool(self.chk_rel_sym_x.isChecked()) if hasattr(self, "chk_rel_sym_x") else False,
+            "rel_sym_y": bool(self.chk_rel_sym_y.isChecked()) if hasattr(self, "chk_rel_sym_y") else False,
+        }
+
+    def _apply_nav_config(self, cfg: Dict[str, Any]):
+        if not isinstance(cfg, dict) or not hasattr(self, "combo_range_mode"):
+            return
+        prev_block = self._block_updates
+        self._block_updates = True
+        try:
+            if "range_mode" in cfg:
+                rm = int(cfg["range_mode"])
+                if 0 <= rm < self.combo_range_mode.count():
+                    self.combo_range_mode.setCurrentIndex(rm)
+                    if hasattr(self, "range_stack") and rm < self.range_stack.count():
+                        self.range_stack.setCurrentIndex(rm)
+            if "x_unit" in cfg and hasattr(self, "combo_x_unit"):
+                for i in range(self.combo_x_unit.count()):
+                    if self.combo_x_unit.itemData(i) == cfg["x_unit"]:
+                        self.combo_x_unit.setCurrentIndex(i)
+                        break
+            if "rel_unit" in cfg and hasattr(self, "combo_rel_unit"):
+                for i in range(self.combo_rel_unit.count()):
+                    if self.combo_rel_unit.itemData(i) == cfg["rel_unit"]:
+                        self.combo_rel_unit.setCurrentIndex(i)
+                        break
+            if "rel_anchor" in cfg and hasattr(self, "combo_rel_anchor"):
+                for i in range(self.combo_rel_anchor.count()):
+                    if self.combo_rel_anchor.itemData(i) == cfg["rel_anchor"]:
+                        self.combo_rel_anchor.setCurrentIndex(i)
+                        break
+            if "rel_track_stim" in cfg and hasattr(self, "chk_rel_track_stim"):
+                self.chk_rel_track_stim.setChecked(bool(cfg["rel_track_stim"]))
+            if "rel_stim" in cfg and hasattr(self, "spin_rel_stim") and not self.chk_rel_track_stim.isChecked():
+                self.spin_rel_stim.setValue(int(cfg["rel_stim"]))
+            if "rel_follow" in cfg and hasattr(self, "chk_rel_follow"):
+                self.chk_rel_follow.setChecked(bool(cfg["rel_follow"]))
+            if "rel_apply_x" in cfg and hasattr(self, "chk_rel_apply_x"):
+                self.chk_rel_apply_x.setChecked(bool(cfg["rel_apply_x"]))
+            if "rel_apply_y" in cfg and hasattr(self, "chk_rel_apply_y"):
+                self.chk_rel_apply_y.setChecked(bool(cfg["rel_apply_y"]))
+            if "rel_sym_x" in cfg and hasattr(self, "chk_rel_sym_x"):
+                self.chk_rel_sym_x.setChecked(bool(cfg["rel_sym_x"]))
+            if "rel_sym_y" in cfg and hasattr(self, "chk_rel_sym_y"):
+                self.chk_rel_sym_y.setChecked(bool(cfg["rel_sym_y"]))
+            self._update_rel_axis_enabled_states()
+        finally:
+            self._block_updates = prev_block
+
+    # --- Unit conversion helpers for X & Y limits ---
+    def _get_view_native_x_unit(self, view=None) -> str:
+        target = view if view is not None else self.active_view
+        cls_name = target.__class__.__name__ if target is not None else ""
+        if cls_name in (
+            "SingleTracePGView",
+            "SingleTraceView",
+            "MultiTraceFixedPGView",
+            "MultiTraceFixedView",
+        ):
+            return "s"
+        if cls_name in ("UnitPGView", "UnitView"):
+            return "ms"
+        return "samples"
+
+    def _get_view_native_y_unit(self, view=None) -> str:
+        target = view if view is not None else self.active_view
+        cls_name = target.__class__.__name__ if target is not None else ""
+        if cls_name in (
+            "SingleTracePGView",
+            "SingleTraceView",
+            "MultiTraceFixedPGView",
+            "MultiTraceFixedView",
+        ):
+            return "mV"
+        if cls_name == "MultiTracePGView" and getattr(target, "y_axis_mode", "sweep") == "time":
+            return "s"
+        return "sweeps"
+
+    def _get_effective_x_unit(self, view=None) -> str:
+        sel = self.combo_x_unit.currentData() if hasattr(self, "combo_x_unit") else "native"
+        if not sel or sel == "native":
+            return self._get_view_native_x_unit(view)
+        return str(sel)
+
+    def _native_x_to_display(self, val_native: float, view=None, is_delta: bool = False) -> float:
+        from .shared_viewport import get_sampling_rate_hz, sample_to_ms
+
+        native_u = self._get_view_native_x_unit(view)
+        disp_u = self._get_effective_x_unit(view)
+        if native_u == disp_u:
+            return float(val_native)
+
+        state = self._get_effective_state(view)
+        sr_hz = get_sampling_rate_hz(state) or 0.0
+        pre_offset_s = float(getattr(state, "pre_offset_s", 0.0) or 0.0) if state is not None else 0.0
+
+        # Convert native -> ms
+        if native_u == "ms":
+            val_ms = float(val_native)
+        elif native_u == "s":
+            val_ms = float(val_native) * 1000.0
+        else:  # samples
+            if sr_hz <= 0:
+                return float(val_native)
+            val_ms = (float(val_native) / sr_hz) * 1000.0 if is_delta else sample_to_ms(val_native, sr_hz, pre_offset_s)
+
+        # Convert ms -> disp_u
+        if disp_u == "ms":
+            return val_ms
+        if disp_u == "s":
+            return val_ms / 1000.0
+        # samples
+        if sr_hz <= 0:
+            return float(val_native)
+        from .shared_viewport import ms_to_sample
+        return (val_ms / 1000.0) * sr_hz if is_delta else ms_to_sample(val_ms, sr_hz, pre_offset_s)
+
+    def _display_x_to_native(self, val_display: float, view=None, is_delta: bool = False) -> float:
+        from .shared_viewport import get_sampling_rate_hz, ms_to_sample, sample_to_ms
+
+        native_u = self._get_view_native_x_unit(view)
+        disp_u = self._get_effective_x_unit(view)
+        if native_u == disp_u:
+            return float(val_display)
+
+        state = self._get_effective_state(view)
+        sr_hz = get_sampling_rate_hz(state) or 0.0
+        pre_offset_s = float(getattr(state, "pre_offset_s", 0.0) or 0.0) if state is not None else 0.0
+
+        # Convert disp_u -> ms
+        if disp_u == "ms":
+            val_ms = float(val_display)
+        elif disp_u == "s":
+            val_ms = float(val_display) * 1000.0
+        else:  # samples
+            if sr_hz <= 0:
+                return float(val_display)
+            val_ms = (float(val_display) / sr_hz) * 1000.0 if is_delta else sample_to_ms(val_display, sr_hz, pre_offset_s)
+
+        # Convert ms -> native_u
+        if native_u == "ms":
+            return val_ms
+        if native_u == "s":
+            return val_ms / 1000.0
+        # samples
+        if sr_hz <= 0:
+            return float(val_display)
+        return (val_ms / 1000.0) * sr_hz if is_delta else ms_to_sample(val_ms, sr_hz, pre_offset_s)
+
+    def _update_limit_spinbox_units(self, view=None):
+        x_u = self._get_effective_x_unit(view)
+        y_u = self._get_view_native_y_unit(view)
+
+        x_suffix_map = {"samples": " samp", "ms": " ms", "s": " s"}
+        x_step_map = {"samples": 10.0, "ms": 1.0, "s": 0.005}
+        x_dec_map = {"samples": 2, "ms": 3, "s": 4}
+
+        y_suffix_map = {"sweeps": " sw", "s": " s", "mV": " mV"}
+        y_step_map = {"sweeps": 1.0, "s": 1.0, "mV": 0.1}
+        y_dec_map = {"sweeps": 2, "s": 3, "mV": 4}
+
+        x_suf = x_suffix_map.get(x_u, "")
+        x_step = x_step_map.get(x_u, 1.0)
+        x_dec = x_dec_map.get(x_u, 4)
+
+        y_suf = y_suffix_map.get(y_u, "")
+        y_step = y_step_map.get(y_u, 1.0)
+        y_dec = y_dec_map.get(y_u, 4)
+
+        for sp in (
+            self.spin_xlim_min,
+            self.spin_xlim_max,
+            self.spin_x_center,
+            self.spin_x_width,
+            self.spin_x_rel_min,
+            self.spin_x_rel_max,
+        ):
+            with QSignalBlocker(sp):
+                sp.setSuffix(x_suf)
+                sp.setSingleStep(x_step)
+                sp.setDecimals(x_dec)
+
+        for sp in (
+            self.spin_ylim_min,
+            self.spin_ylim_max,
+            self.spin_y_center,
+            self.spin_y_height,
+            self.spin_y_rel_min,
+            self.spin_y_rel_max,
+        ):
+            with QSignalBlocker(sp):
+                sp.setSuffix(y_suf)
+                sp.setSingleStep(y_step)
+                sp.setDecimals(y_dec)
+
+    def _on_x_unit_changed(self, idx: int):
+        if self._block_updates:
+            return
+        self._block_updates = True
+        try:
+            self._update_limit_spinbox_units(self.active_view)
+            vr = self._get_active_view_range(self.active_view)
+            if vr is not None:
+                (xmin, xmax), (ymin, ymax) = vr
+                self._populate_range_spinboxes(
+                    xmin, xmax, ymin, ymax, view=self.active_view
+                )
+        finally:
+            self._block_updates = False
+
+    # --- Zoom History (Back / Forward) ---
+    def _update_nav_history_buttons(self, view=None):
+        if not hasattr(self, "btn_nav_back"):
+            return
+        target = view if view is not None else self.active_view
+        if not self._is_view_alive(target):
+            self.btn_nav_back.setEnabled(False)
+            self.btn_nav_forward.setEnabled(False)
+            return
+        vid = id(target)
+        hist = self._nav_history.get(vid, [])
+        idx = self._nav_history_idx.get(vid, -1)
+        self.btn_nav_back.setEnabled(idx > 0)
+        self.btn_nav_forward.setEnabled(0 <= idx < len(hist) - 1)
+
+    def _record_nav_history(self, view, x_range, y_range):
+        if self._nav_restoring_history or not self._is_view_alive(view):
+            return
+        vid = id(view)
+        hist = self._nav_history.setdefault(vid, [])
+        idx = self._nav_history_idx.get(vid, -1)
+        entry = (
+            (float(x_range[0]), float(x_range[1])),
+            (float(y_range[0]), float(y_range[1])),
+        )
+        if 0 <= idx < len(hist):
+            cur_x, cur_y = hist[idx]
+            if (
+                abs(cur_x[0] - entry[0][0]) < 1e-6
+                and abs(cur_x[1] - entry[0][1]) < 1e-6
+                and abs(cur_y[0] - entry[1][0]) < 1e-6
+                and abs(cur_y[1] - entry[1][1]) < 1e-6
+            ):
+                self._update_nav_history_buttons(view)
+                return
+            del hist[idx + 1 :]
+        hist.append(entry)
+        if len(hist) > 50:
+            hist.pop(0)
+        self._nav_history_idx[vid] = len(hist) - 1
+        self._update_nav_history_buttons(view)
+
+    def _step_nav_history(self, delta: int):
+        if not self._is_view_alive(self.active_view):
+            return
+        vid = id(self.active_view)
+        hist = self._nav_history.get(vid, [])
+        idx = self._nav_history_idx.get(vid, -1)
+        new_idx = idx + delta
+        if not (0 <= new_idx < len(hist)):
+            return
+        self._nav_history_idx[vid] = new_idx
+        x_range, y_range = hist[new_idx]
+        self._nav_restoring_history = True
+        self._block_updates = True
+        try:
+            self._apply_raw_view_range(self.active_view, x_range, y_range)
+            self._populate_range_spinboxes(
+                x_range[0], x_range[1], y_range[0], y_range[1], view=self.active_view
+            )
+        finally:
+            self._block_updates = False
+            self._nav_restoring_history = False
+        self._update_nav_history_buttons(self.active_view)
+        self.settingsChanged.emit()
+
+    def _on_nav_back_clicked(self):
+        self._step_nav_history(-1)
+
+    def _on_nav_forward_clicked(self):
+        self._step_nav_history(1)
+
+    # --- Relative (unit & stimulus) helpers ---
+    def _refresh_rel_unit_combo(self):
+        if not hasattr(self, "combo_rel_unit"):
+            return
+        state = self._get_effective_state()
+        curr_data = self.combo_rel_unit.currentData()
+        with QSignalBlocker(self.combo_rel_unit):
+            self.combo_rel_unit.clear()
+            self.combo_rel_unit.addItem("(Tracked / Active Unit)", userData="tracked")
+            self.combo_rel_unit.addItem("(None)", userData=None)
+            if state is not None and getattr(state, "spike_groups", None):
+                for i, sg in enumerate(state.spike_groups):
+                    u_name = getattr(getattr(sg, "event", None), "name", None) or f"unit_{i}"
+                    ch = getattr(sg, "channel", "")
+                    ch_info = f" [{ch}]" if ch else ""
+                    self.combo_rel_unit.addItem(f"Unit {i}: {u_name}{ch_info}", userData=i)
+            restored = False
+            for idx in range(self.combo_rel_unit.count()):
+                if self.combo_rel_unit.itemData(idx) == curr_data:
+                    self.combo_rel_unit.setCurrentIndex(idx)
+                    restored = True
+                    break
+            if not restored:
+                self.combo_rel_unit.setCurrentIndex(0)
+
+    def _sync_rel_stim_widget(self, state=None):
+        if not hasattr(self, "spin_rel_stim"):
+            return
+        st = state if state is not None else self._get_effective_state()
+        ev = getattr(st, "event_signal", None) if st is not None else None
+        max_stim = max(0, len(ev) - 1) if ev is not None and len(ev) > 0 else 10_000_000
+        with QSignalBlocker(self.spin_rel_stim):
+            self.spin_rel_stim.setMaximum(max_stim)
+            if self.chk_rel_track_stim.isChecked():
+                cur_stim = int(getattr(st, "stimno", 0) or 0) if st is not None else 0
+                cur_stim = max(0, min(cur_stim, max_stim))
+                self.spin_rel_stim.setValue(cur_stim)
+        self.spin_rel_stim.setEnabled(not self.chk_rel_track_stim.isChecked())
+
+    def _update_rel_axis_enabled_states(self):
+        if not hasattr(self, "chk_rel_apply_x"):
+            return
+        en_x = self.chk_rel_apply_x.isChecked()
+        sym_x = self.chk_rel_sym_x.isChecked()
+        self.spin_x_rel_max.setEnabled(en_x)
+        self.chk_rel_sym_x.setEnabled(en_x)
+        self.spin_x_rel_min.setEnabled(en_x and not sym_x)
+
+        en_y = self.chk_rel_apply_y.isChecked()
+        sym_y = self.chk_rel_sym_y.isChecked()
+        self.spin_y_rel_max.setEnabled(en_y)
+        self.chk_rel_sym_y.setEnabled(en_y)
+        self.spin_y_rel_min.setEnabled(en_y and not sym_y)
+
+    def _get_unit_all_spikes(self, state, sg):
+        """Return ``(sweeps_np, samples_np)`` as 1D arrays for all valid spikes of ``sg``."""
+        import numpy as np
+        from .shared_viewport import get_sampling_rate_hz
+
+        if sg is None:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+
+        sr_hz = get_sampling_rate_hz(state)
+        pre_offset_s = float(getattr(state, "pre_offset_s", 0.0) or 0.0) if state is not None else 0.0
+        event_signal = getattr(state, "event_signal", None) if state is not None else None
+        window_size = getattr(state, "window_size", None) if state is not None else None
+
+        if (
+            event_signal is not None
+            and len(event_signal) > 0
+            and sr_hz
+            and sr_hz > 0
+            and hasattr(sg, "get_valid_sweep_indices_and_samples")
+        ):
+            try:
+                sweeps, samples = sg.get_valid_sweep_indices_and_samples(
+                    event_signal, sr_hz, window_size, pre_offset_s=pre_offset_s
+                )
+                if len(sweeps) > 0:
+                    return np.asarray(sweeps, dtype=np.int64), np.asarray(samples, dtype=np.float64)
+            except Exception:
+                pass
+
+        idx_arr = getattr(sg, "idx_arr", None)
+        if idx_arr is not None:
+            sw_list = []
+            samp_list = []
+            for sw, entry in enumerate(idx_arr):
+                if entry is None:
+                    continue
+                val = entry[0] if isinstance(entry, (tuple, list)) else entry
+                if val is None:
+                    continue
+                try:
+                    val_f = float(val)
+                    if not np.isnan(val_f):
+                        sw_list.append(int(sw))
+                        samp_list.append(val_f)
+                except (TypeError, ValueError):
+                    continue
+            if sw_list:
+                return np.asarray(sw_list, dtype=np.int64), np.asarray(samp_list, dtype=np.float64)
+
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+
+    def _get_unit_anchor_samples(self, state, sg, stimno: int, anchor_mode: str = "at_stim"):
+        """Return ``(sample_min, sample_max, note)`` according to ``anchor_mode``.
+
+        Supported ``anchor_mode`` values:
+        - ``"at_stim"``: spike at ``stimno`` (falling back to nearest sweep)
+        - ``"most_recent"``: spike at the latest (highest sweep index) event of ``sg``
+        - ``"mean"``: mean sample latency across all spikes of ``sg``
+        - ``"minmax"``: ``(min_sample, max_sample)`` bounds across all spikes of ``sg``
+        """
+        import numpy as np
+
+        if sg is None:
+            return None, None, "no unit"
+
+        sweeps, samples = self._get_unit_all_spikes(state, sg)
+        if len(samples) == 0:
+            return None, None, "no spikes"
+
+        if anchor_mode == "most_recent":
+            last_i = int(np.argmax(sweeps))
+            s = float(samples[last_i])
+            return s, s, f"latest @ stim {int(sweeps[last_i])}"
+
+        if anchor_mode == "mean":
+            m = float(np.mean(samples))
+            return m, m, f"mean of {len(samples)}"
+
+        if anchor_mode == "minmax":
+            lo = float(np.min(samples))
+            hi = float(np.max(samples))
+            return lo, hi, f"min..max of {len(samples)}"
+
+        # Default: "at_stim" (exact stimno first, else nearest sweep)
+        exact = np.where(sweeps == int(stimno))[0]
+        if len(exact) > 0:
+            s = float(samples[exact[0]])
+            return s, s, f"@ stim {int(stimno)}"
+        nearest_i = int(np.argmin(np.abs(sweeps - int(stimno))))
+        s = float(samples[nearest_i])
+        return s, s, f"nearest stim {int(sweeps[nearest_i])}"
+
+    def _sample_to_view_native_x(self, sample_pos: float, state, view=None) -> float:
+        from .shared_viewport import get_sampling_rate_hz
+
+        native_u = self._get_view_native_x_unit(view)
+        if native_u == "ms":
+            # UnitPGView / UnitView are already centered at 0 ms around the spike
+            return 0.0
+        if native_u == "s":
+            sr_hz = get_sampling_rate_hz(state) or 0.0
+            pre_offset_s = float(getattr(state, "pre_offset_s", 0.0) or 0.0) if state is not None else 0.0
+            return (float(sample_pos) - pre_offset_s * sr_hz) / sr_hz if sr_hz > 0 else 0.0
+        return float(sample_pos)
+
+    def _resolve_relative_unit(self, target, state):
+        unit_sel = self.combo_rel_unit.currentData() if hasattr(self, "combo_rel_unit") else "tracked"
+        spike_groups = getattr(state, "spike_groups", None) if state is not None else None
+        if unit_sel == "tracked":
+            bound = self._resolve_active_view_bound_unit(target) if target is not None else None
+            cand = bound if bound is not None else (getattr(state, "cur_spike_group", None) if state is not None else None)
+            if cand is not None and spike_groups and 0 <= int(cand) < len(spike_groups):
+                idx = int(cand)
+                return idx, spike_groups[idx], unit_sel
+        elif isinstance(unit_sel, int):
+            if spike_groups and 0 <= unit_sel < len(spike_groups):
+                return unit_sel, spike_groups[unit_sel], unit_sel
+        return None, None, unit_sel
+
+    def _resolve_relative_reference(self, view=None):
+        """Resolve ``(x_ref_min, x_ref_max, y_ref_min, y_ref_max, info_text)`` in native view coordinates."""
+        target = view if view is not None else self.active_view
+        state = self._get_effective_state(target)
+        cls_name = target.__class__.__name__ if target is not None else ""
+
+        # 1. Resolve stimulus number (tracked current stimno or explicit spinbox value)
+        ev = getattr(state, "event_signal", None) if state is not None else None
+        n_stims = len(ev) if ev is not None else 0
+        if self.chk_rel_track_stim.isChecked():
+            stimno = int(getattr(state, "stimno", 0) or 0) if state is not None else 0
+            if n_stims > 0:
+                stimno = max(0, min(stimno, n_stims - 1))
+        else:
+            stimno = int(self.spin_rel_stim.value())
+
+        # 2. Resolve unit & anchor mode
+        unit_idx, sg, unit_sel = self._resolve_relative_unit(target, state)
+        anchor_mode = (
+            self.combo_rel_anchor.currentData()
+            if hasattr(self, "combo_rel_anchor")
+            else "at_stim"
+        ) or "at_stim"
+
+        # 3. Resolve X reference bounds in native view coordinates
+        x_ref_min, x_ref_max = 0.0, 0.0
+        x_note = "no unit"
+        if sg is not None:
+            s_lo, s_hi, note = self._get_unit_anchor_samples(state, sg, stimno, anchor_mode)
+            if s_lo is not None and s_hi is not None:
+                x_ref_min = self._sample_to_view_native_x(s_lo, state, target)
+                x_ref_max = self._sample_to_view_native_x(s_hi, state, target)
+                x_note = f"Unit {unit_idx} ({note})"
+            else:
+                x_note = f"Unit {unit_idx} ({note})"
+        elif unit_sel == "tracked":
+            x_note = "no tracked unit"
+
+        # 4. Resolve Y reference in native view coordinates
+        y_unit = self._get_view_native_y_unit(target)
+        if y_unit == "mV":
+            y_ref = 0.0
+        elif cls_name == "MultiTracePGView" and y_unit == "s":
+            stim_times_s = target._get_stim_times_s() if hasattr(target, "_get_stim_times_s") else None
+            if stim_times_s is not None and len(stim_times_s) > 0:
+                cur_stim = int(getattr(state, "stimno", 0) or 0) if state is not None else 0
+                t_sel = stim_times_s[min(max(0, cur_stim), len(stim_times_s) - 1)]
+                t_ref = stim_times_s[min(max(0, stimno), len(stim_times_s) - 1)]
+                y_ref = float(t_ref - t_sel)
+            else:
+                y_ref = float(stimno)
+        else:
+            y_ref = float(stimno)
+
+        disp_x_lo = self._native_x_to_display(x_ref_min, target, is_delta=False)
+        disp_x_hi = self._native_x_to_display(x_ref_max, target, is_delta=False)
+        if abs(disp_x_hi - disp_x_lo) > 1e-9:
+            x_disp_str = f"{disp_x_lo:.4g}..{disp_x_hi:.4g}"
+        else:
+            x_disp_str = f"{disp_x_lo:.4g}"
+        stim_tag = f"Stim {stimno}" + (" [tracked]" if self.chk_rel_track_stim.isChecked() else "")
+        info = f"Ref: X={x_disp_str} ({x_note}), Y={y_ref:.4g} ({stim_tag})"
+        return x_ref_min, x_ref_max, y_ref, y_ref, info
+
+    def _populate_range_spinboxes(self, xmin: float, xmax: float, ymin: float, ymax: float, view=None):
+        mode = self.combo_range_mode.currentIndex()
+        disp_xmin = self._native_x_to_display(xmin, view, is_delta=False)
+        disp_xmax = self._native_x_to_display(xmax, view, is_delta=False)
+        if mode == 0:  # Absolute
+            self.spin_xlim_min.setValue(disp_xmin)
+            self.spin_xlim_max.setValue(disp_xmax)
+            self.spin_ylim_min.setValue(ymin)
+            self.spin_ylim_max.setValue(ymax)
+        elif mode == 1:  # Diff
+            self.spin_x_center.setValue((disp_xmin + disp_xmax) / 2.0)
+            self.spin_x_width.setValue(disp_xmax - disp_xmin)
+            self.spin_y_center.setValue((ymin + ymax) / 2.0)
+            self.spin_y_height.setValue(ymax - ymin)
+        else:  # Relative (unit & stimulus)
+            self._sync_rel_stim_widget(self._get_effective_state(view))
+            x_ref_min, x_ref_max, y_ref_min, y_ref_max, info = self._resolve_relative_reference(view)
+            dx_min = self._native_x_to_display(xmin - x_ref_min, view, is_delta=True)
+            dx_max = self._native_x_to_display(xmax - x_ref_max, view, is_delta=True)
+            self.spin_x_rel_min.setValue(dx_min)
+            self.spin_x_rel_max.setValue(dx_max)
+            self.spin_y_rel_min.setValue(ymin - y_ref_min)
+            self.spin_y_rel_max.setValue(ymax - y_ref_max)
+            self.lbl_rel_ref.setText(info)
+
     def _populate_navigation(self, view):
         self._block_updates = True
         try:
@@ -2852,24 +3722,30 @@ class ViewSettingsPanel(QWidget):
             else:
                 self.btn_nav_normal.setChecked(True)
 
-            # Range
+            # Refresh relative reference widgets & restore per-view nav config if saved
+            self._refresh_rel_unit_combo()
+            saved_cfg = self._nav_view_configs.get(id(view))
+            if saved_cfg is not None:
+                self._apply_nav_config(saved_cfg)
+            self._sync_rel_stim_widget(self._get_effective_state(view))
+            self._update_limit_spinbox_units(view)
+            self._update_rel_axis_enabled_states()
+            _, _, _, _, info = self._resolve_relative_reference(view)
+            self.lbl_rel_ref.setText(info)
+
+            # Range & initial history entry
+            vr = self._get_active_view_range(view)
+            if vr is not None:
+                (xmin, xmax), (ymin, ymax) = vr
+                self._populate_range_spinboxes(xmin, xmax, ymin, ymax, view=view)
+                if id(view) not in self._nav_history:
+                    self._record_nav_history(view, (xmin, xmax), (ymin, ymax))
+                else:
+                    self._update_nav_history_buttons(view)
+
             if hasattr(view, "get_view_range") and callable(
                 getattr(view, "get_view_range")
             ):
-                (xmin, xmax), (ymin, ymax) = view.get_view_range()
-                
-                # Populate based on current range mode
-                if self.combo_range_mode.currentIndex() == 0:  # Absolute mode
-                    self.spin_xlim_min.setValue(xmin)
-                    self.spin_xlim_max.setValue(xmax)
-                    self.spin_ylim_min.setValue(ymin)
-                    self.spin_ylim_max.setValue(ymax)
-                else:  # Diff mode
-                    self.spin_x_center.setValue((xmin + xmax) / 2)
-                    self.spin_x_width.setValue(xmax - xmin)
-                    self.spin_y_center.setValue((ymin + ymax) / 2)
-                    self.spin_y_height.setValue(ymax - ymin)
-
                 plot = (
                     view.get_primary_nav_plot()
                     if hasattr(view, "get_primary_nav_plot")
@@ -2882,23 +3758,6 @@ class ViewSettingsPanel(QWidget):
                 if hasattr(view, "register_nav_mode_callback"):
                     self._connected_nav_view = view
                     view.register_nav_mode_callback(self._on_view_nav_mode_changed)
-
-            elif hasattr(view, "ax"):
-                xlim = view.ax.get_xlim()
-                ylim = view.ax.get_ylim()
-                xmin, xmax = float(min(xlim)), float(max(xlim))
-                ymin, ymax = float(min(ylim)), float(max(ylim))
-                
-                if self.combo_range_mode.currentIndex() == 0:  # Absolute mode
-                    self.spin_xlim_min.setValue(xmin)
-                    self.spin_xlim_max.setValue(xmax)
-                    self.spin_ylim_min.setValue(ymin)
-                    self.spin_ylim_max.setValue(ymax)
-                else:  # Diff mode
-                    self.spin_x_center.setValue((xmin + xmax) / 2)
-                    self.spin_x_width.setValue(xmax - xmin)
-                    self.spin_y_center.setValue((ymin + ymax) / 2)
-                    self.spin_y_height.setValue(ymax - ymin)
         finally:
             self._block_updates = False
 
@@ -2936,101 +3795,207 @@ class ViewSettingsPanel(QWidget):
             or self.spin_x_width.hasFocus()
             or self.spin_y_center.hasFocus()
             or self.spin_y_height.hasFocus()
+            or self.spin_x_rel_min.hasFocus()
+            or self.spin_x_rel_max.hasFocus()
+            or self.spin_y_rel_min.hasFocus()
+            or self.spin_y_rel_max.hasFocus()
         ):
             return
-        if hasattr(self.active_view, "get_view_range") and callable(
-            getattr(self.active_view, "get_view_range")
-        ):
-            (xmin, xmax), (ymin, ymax) = self.active_view.get_view_range()
+        vr = self._get_active_view_range(self.active_view)
+        if vr is not None:
+            (xmin, xmax), (ymin, ymax) = vr
+            self._record_nav_history(self.active_view, (xmin, xmax), (ymin, ymax))
             self._block_updates = True
             try:
-                if self.combo_range_mode.currentIndex() == 0:  # Absolute mode
-                    self.spin_xlim_min.setValue(xmin)
-                    self.spin_xlim_max.setValue(xmax)
-                    self.spin_ylim_min.setValue(ymin)
-                    self.spin_ylim_max.setValue(ymax)
-                else:  # Diff mode
-                    self.spin_x_center.setValue((xmin + xmax) / 2)
-                    self.spin_x_width.setValue(xmax - xmin)
-                    self.spin_y_center.setValue((ymin + ymax) / 2)
-                    self.spin_y_height.setValue(ymax - ymin)
+                self._populate_range_spinboxes(
+                    xmin, xmax, ymin, ymax, view=self.active_view
+                )
             finally:
                 self._block_updates = False
 
     def _on_range_mode_changed(self, idx: int):
+        if hasattr(self, "range_stack") and 0 <= idx < self.range_stack.count():
+            self.range_stack.setCurrentIndex(idx)
+        if self._block_updates:
+            return
+        self._block_updates = True
+        try:
+            if idx == 2:
+                self._refresh_rel_unit_combo()
+                self._sync_rel_stim_widget()
+                self._update_rel_axis_enabled_states()
+                _, _, _, _, info = self._resolve_relative_reference()
+                self.lbl_rel_ref.setText(info)
+            vr = self._get_active_view_range()
+            if vr is not None:
+                (xmin, xmax), (ymin, ymax) = vr
+                self._populate_range_spinboxes(
+                    xmin, xmax, ymin, ymax, view=self.active_view
+                )
+        finally:
+            self._block_updates = False
+
+    def _on_rel_track_stim_toggled(self, checked: bool):
+        self._sync_rel_stim_widget()
+        self._on_rel_reference_changed()
+
+    def _on_rel_apply_axis_toggled(self, checked: bool):
+        self._update_rel_axis_enabled_states()
+
+    def _on_rel_sym_x_toggled(self, checked: bool):
+        self._update_rel_axis_enabled_states()
+        if checked and not self._block_updates:
+            val = abs(float(self.spin_x_rel_max.value()))
+            with QSignalBlocker(self.spin_x_rel_min), QSignalBlocker(self.spin_x_rel_max):
+                self.spin_x_rel_max.setValue(val)
+                self.spin_x_rel_min.setValue(-val)
+            self._on_apply_limits_clicked()
+
+    def _on_rel_sym_y_toggled(self, checked: bool):
+        self._update_rel_axis_enabled_states()
+        if checked and not self._block_updates:
+            val = abs(float(self.spin_y_rel_max.value()))
+            with QSignalBlocker(self.spin_y_rel_min), QSignalBlocker(self.spin_y_rel_max):
+                self.spin_y_rel_max.setValue(val)
+                self.spin_y_rel_min.setValue(-val)
+            self._on_apply_limits_clicked()
+
+    def _on_rel_max_edited_x(self):
+        if self.chk_rel_sym_x.isChecked():
+            val = abs(float(self.spin_x_rel_max.value()))
+            with QSignalBlocker(self.spin_x_rel_min), QSignalBlocker(self.spin_x_rel_max):
+                self.spin_x_rel_max.setValue(val)
+                self.spin_x_rel_min.setValue(-val)
+        self._on_apply_limits_clicked()
+
+    def _on_rel_max_edited_y(self):
+        if self.chk_rel_sym_y.isChecked():
+            val = abs(float(self.spin_y_rel_max.value()))
+            with QSignalBlocker(self.spin_y_rel_min), QSignalBlocker(self.spin_y_rel_max):
+                self.spin_y_rel_max.setValue(val)
+                self.spin_y_rel_min.setValue(-val)
+        self._on_apply_limits_clicked()
+
+    def _apply_rel_x_preset_ms(self, half_ms: float):
+        if not self._is_view_alive(self.active_view):
+            return
+        from .shared_viewport import get_sampling_rate_hz
+
+        disp_u = self._get_effective_x_unit(self.active_view)
+        if disp_u == "ms":
+            half_disp = float(half_ms)
+        elif disp_u == "s":
+            half_disp = float(half_ms) / 1000.0
+        else:  # samples
+            sr_hz = get_sampling_rate_hz(self._get_effective_state(self.active_view)) or 1000.0
+            half_disp = (float(half_ms) / 1000.0) * sr_hz
+
+        with QSignalBlocker(self.chk_rel_apply_x), QSignalBlocker(self.spin_x_rel_min), QSignalBlocker(self.spin_x_rel_max):
+            self.chk_rel_apply_x.setChecked(True)
+            self.spin_x_rel_min.setValue(-half_disp)
+            self.spin_x_rel_max.setValue(half_disp)
+        self._update_rel_axis_enabled_states()
+        self._on_apply_limits_clicked()
+
+    def _apply_rel_y_preset_sweeps(self, half_sw: float):
+        if not self._is_view_alive(self.active_view):
+            return
+        with QSignalBlocker(self.chk_rel_apply_y), QSignalBlocker(self.spin_y_rel_min), QSignalBlocker(self.spin_y_rel_max):
+            self.chk_rel_apply_y.setChecked(True)
+            self.spin_y_rel_min.setValue(-float(half_sw))
+            self.spin_y_rel_max.setValue(float(half_sw))
+        self._update_rel_axis_enabled_states()
+        self._on_apply_limits_clicked()
+
+    def _on_fit_unit_clicked(self):
+        """Fit active view to the selected/tracked unit's full latency and sweep extent."""
         if self._block_updates or not self._is_view_alive(self.active_view):
             return
-        # Switch between absolute and diff layouts
-        is_absolute = (idx == 0)
-        
-        # Update form layout - replace the widget in the row
-        if is_absolute:
-            # Show absolute, hide diff
-            self._replace_form_row("X Range:", self.x_abs_layout)
-            self._replace_form_row("Y Range:", self.y_abs_layout)
-        else:
-            # Show diff, hide absolute
-            self._replace_form_row("X Range:", self.x_diff_layout)
-            self._replace_form_row("Y Range:", self.y_diff_layout)
-        
-        # Re-populate from current view range
-        if hasattr(self.active_view, "get_view_range") and callable(
-            getattr(self.active_view, "get_view_range")
-        ):
-            (xmin, xmax), (ymin, ymax) = self.active_view.get_view_range()
-            if is_absolute:
-                self.spin_xlim_min.setValue(xmin)
-                self.spin_xlim_max.setValue(xmax)
-                self.spin_ylim_min.setValue(ymin)
-                self.spin_ylim_max.setValue(ymax)
-            else:
-                self.spin_x_center.setValue((xmin + xmax) / 2)
-                self.spin_x_width.setValue(xmax - xmin)
-                self.spin_y_center.setValue((ymin + ymax) / 2)
-                self.spin_y_height.setValue(ymax - ymin)
-        elif hasattr(self.active_view, "ax"):
-            xlim = self.active_view.ax.get_xlim()
-            ylim = self.active_view.ax.get_ylim()
-            xmin, xmax = float(min(xlim)), float(max(xlim))
-            ymin, ymax = float(min(ylim)), float(max(ylim))
-            if is_absolute:
-                self.spin_xlim_min.setValue(xmin)
-                self.spin_xlim_max.setValue(xmax)
-                self.spin_ylim_min.setValue(ymin)
-                self.spin_ylim_max.setValue(ymax)
-            else:
-                self.spin_x_center.setValue((xmin + xmax) / 2)
-                self.spin_x_width.setValue(xmax - xmin)
-                self.spin_y_center.setValue((ymin + ymax) / 2)
-                self.spin_y_height.setValue(ymax - ymin)
+        import numpy as np
+        from .shared_viewport import get_sampling_rate_hz
 
-    def _replace_form_row(self, label: str, new_layout: QHBoxLayout):
-        """Replace a form row's layout while keeping the label."""
-        # Find the form layout in grp_navigation
-        form_layout = None
-        for i in range(self.grp_navigation.layout().count()):
-            item = self.grp_navigation.layout().itemAt(i)
-            if item and item.layout() and isinstance(item.layout(), QFormLayout):
-                form_layout = item.layout()
-                break
-        if form_layout:
-            # Find the row index
-            for row in range(form_layout.rowCount()):
-                if form_layout.itemAt(row, QFormLayout.LabelRole):
-                    lbl = form_layout.itemAt(row, QFormLayout.LabelRole).widget()
-                    if lbl and lbl.text().startswith(label.replace(":", "")):
-                        # Remove old field layout
-                        old_field = form_layout.itemAt(row, QFormLayout.FieldRole)
-                        if old_field:
-                            # Remove all widgets from old layout
-                            while old_field.layout().count():
-                                child = old_field.layout().takeAt(0)
-                                if child.widget():
-                                    child.widget().setParent(None)
-                            form_layout.removeRow(row)
-                        # Insert new layout
-                        form_layout.insertRow(row, label, new_layout)
-                        break
+        state = self._get_effective_state(self.active_view)
+        _, sg, _ = self._resolve_relative_unit(self.active_view, state)
+        if sg is None:
+            return
+        sweeps, samples = self._get_unit_all_spikes(state, sg)
+        if len(samples) == 0:
+            return
+
+        x_lo = self._sample_to_view_native_x(float(np.min(samples)), state, self.active_view)
+        x_hi = self._sample_to_view_native_x(float(np.max(samples)), state, self.active_view)
+        native_x_u = self._get_view_native_x_unit(self.active_view)
+        sr_hz = get_sampling_rate_hz(state) or 0.0
+        if native_x_u == "s":
+            pad_x = 0.005
+        elif native_x_u == "ms":
+            pad_x = 5.0
+        else:
+            pad_x = (0.005 * sr_hz) if sr_hz > 0 else 20.0
+        new_x = (x_lo - pad_x, x_hi + pad_x)
+
+        y_u = self._get_view_native_y_unit(self.active_view)
+        vr = self._get_active_view_range(self.active_view)
+        if y_u == "sweeps":
+            sw_lo = float(np.min(sweeps))
+            sw_hi = float(np.max(sweeps))
+            pad_y = max(1.0, 0.1 * (sw_hi - sw_lo))
+            new_y = (max(0.0, sw_lo - pad_y), sw_hi + pad_y)
+        else:
+            new_y = vr[1] if vr is not None else None
+
+        self._block_updates = True
+        try:
+            self._apply_raw_view_range(self.active_view, new_x, new_y)
+            after = self._get_active_view_range(self.active_view)
+            if after is not None:
+                self._record_nav_history(self.active_view, after[0], after[1])
+                self._populate_range_spinboxes(
+                    after[0][0], after[0][1], after[1][0], after[1][1], view=self.active_view
+                )
+        finally:
+            self._block_updates = False
+        self._broadcast_shared_visual_settings(
+            x_range=new_x, y_range=new_y if y_u == "sweeps" else None
+        )
+        self.settingsChanged.emit()
+
+    def _on_rel_reference_changed(self, *args):
+        if self._block_updates:
+            return
+        _, _, _, _, info = self._resolve_relative_reference()
+        self.lbl_rel_ref.setText(info)
+        if (
+            self.combo_range_mode.currentIndex() == 2
+            and self._is_view_alive(self.active_view)
+        ):
+            self._on_apply_limits_clicked()
+
+    def _on_rel_state_updated(self, *args):
+        if not hasattr(self, "combo_rel_unit"):
+            return
+        self._sync_rel_stim_widget()
+        _, _, _, _, info = self._resolve_relative_reference()
+        self.lbl_rel_ref.setText(info)
+        if (
+            self._block_updates
+            or self.combo_range_mode.currentIndex() != 2
+            or not self._is_view_alive(self.active_view)
+        ):
+            return
+        if self.chk_rel_follow.isChecked():
+            self._on_apply_limits_clicked()
+        else:
+            vr = self._get_active_view_range(self.active_view)
+            if vr is not None:
+                (xmin, xmax), (ymin, ymax) = vr
+                self._block_updates = True
+                try:
+                    self._populate_range_spinboxes(
+                        xmin, xmax, ymin, ymax, view=self.active_view
+                    )
+                finally:
+                    self._block_updates = False
 
     def _on_view_nav_mode_changed(self, mode: str):
         if self._block_updates:
@@ -3072,57 +4037,116 @@ class ViewSettingsPanel(QWidget):
     def _on_apply_limits_clicked(self):
         if self._block_updates or not self._is_view_alive(self.active_view):
             return
-        
-        is_absolute = (self.combo_range_mode.currentIndex() == 0)
-        
-        if is_absolute:
-            xmin = float(self.spin_xlim_min.value())
-            xmax = float(self.spin_xlim_max.value())
+
+        mode = self.combo_range_mode.currentIndex()
+        apply_x = True
+        apply_y = True
+
+        if mode == 0:  # Absolute
+            xmin = self._display_x_to_native(float(self.spin_xlim_min.value()), self.active_view, is_delta=False)
+            xmax = self._display_x_to_native(float(self.spin_xlim_max.value()), self.active_view, is_delta=False)
             ymin = float(self.spin_ylim_min.value())
             ymax = float(self.spin_ylim_max.value())
-        else:
-            x_center = float(self.spin_x_center.value())
-            x_width = float(self.spin_x_width.value())
+        elif mode == 1:  # Diff
+            x_center_d = float(self.spin_x_center.value())
+            x_width_d = float(self.spin_x_width.value())
+            xmin = self._display_x_to_native(x_center_d - x_width_d / 2.0, self.active_view, is_delta=False)
+            xmax = self._display_x_to_native(x_center_d + x_width_d / 2.0, self.active_view, is_delta=False)
             y_center = float(self.spin_y_center.value())
             y_height = float(self.spin_y_height.value())
-            xmin = x_center - x_width / 2
-            xmax = x_center + x_width / 2
-            ymin = y_center - y_height / 2
-            ymax = y_center + y_height / 2
-        
-        if xmin >= xmax:
+            ymin = y_center - y_height / 2.0
+            ymax = y_center + y_height / 2.0
+        else:  # Relative (unit & stimulus)
+            apply_x = self.chk_rel_apply_x.isChecked()
+            apply_y = self.chk_rel_apply_y.isChecked()
+            if not apply_x and not apply_y:
+                return
+            x_ref_min, x_ref_max, y_ref_min, y_ref_max, info = self._resolve_relative_reference(self.active_view)
+            self.lbl_rel_ref.setText(info)
+            cur_vr = self._get_active_view_range(self.active_view)
+            if apply_x:
+                dx_min = self._display_x_to_native(float(self.spin_x_rel_min.value()), self.active_view, is_delta=True)
+                dx_max = self._display_x_to_native(float(self.spin_x_rel_max.value()), self.active_view, is_delta=True)
+                xmin = x_ref_min + dx_min
+                xmax = x_ref_max + dx_max
+            else:
+                xmin, xmax = cur_vr[0] if cur_vr is not None else (0.0, 1.0)
+            if apply_y:
+                ymin = y_ref_min + float(self.spin_y_rel_min.value())
+                ymax = y_ref_max + float(self.spin_y_rel_max.value())
+            else:
+                ymin, ymax = cur_vr[1] if cur_vr is not None else (0.0, 1.0)
+
+        if apply_x and xmin >= xmax:
             xmax = xmin + 1.0
-            if is_absolute:
-                self.spin_xlim_max.setValue(xmax)
+            if mode == 0:
+                self.spin_xlim_max.setValue(self._native_x_to_display(xmax, self.active_view, is_delta=False))
+            elif mode == 1:
+                self.spin_x_width.setValue(self._native_x_to_display(1.0, self.active_view, is_delta=True))
             else:
-                self.spin_x_width.setValue(1.0)
-        if ymin >= ymax:
+                self.spin_x_rel_max.setValue(float(self.spin_x_rel_min.value()) + 1.0)
+        if apply_y and ymin >= ymax:
             ymax = ymin + 1.0
-            if is_absolute:
+            if mode == 0:
                 self.spin_ylim_max.setValue(ymax)
-            else:
+            elif mode == 1:
                 self.spin_y_height.setValue(1.0)
+            else:
+                self.spin_y_rel_max.setValue(float(self.spin_y_rel_min.value()) + 1.0)
+
+        x_arg = (xmin, xmax) if apply_x else None
+        y_arg = (ymin, ymax) if apply_y else None
 
         self._block_updates = True
         try:
-            if hasattr(self.active_view, "set_view_range") and callable(
-                getattr(self.active_view, "set_view_range")
-            ):
-                self.active_view.set_view_range((xmin, xmax), (ymin, ymax))
-            elif hasattr(self.active_view, "ax"):
-                self.active_view.ax.set_xlim(xmin, xmax)
-                self.active_view.ax.set_ylim(ymin, ymax)
-                if hasattr(self.active_view, "view") and hasattr(
-                    self.active_view.view, "draw_idle"
-                ):
-                    self.active_view.view.draw_idle()
-                elif hasattr(self.active_view, "canvas") and hasattr(
-                    self.active_view.canvas, "draw_idle"
-                ):
-                    self.active_view.canvas.draw_idle()
+            self._apply_raw_view_range(self.active_view, x_arg, y_arg)
+            after = self._get_active_view_range(self.active_view)
+            if after is not None:
+                self._record_nav_history(self.active_view, after[0], after[1])
         finally:
             self._block_updates = False
-        self._broadcast_shared_visual_settings(x_range=(xmin, xmax))
+
+        broadcast_kwargs = {}
+        if apply_x:
+            broadcast_kwargs["x_range"] = (xmin, xmax)
+        if apply_y and self._get_view_native_y_unit(self.active_view) == "sweeps":
+            broadcast_kwargs["y_range"] = (ymin, ymax)
+        if broadcast_kwargs:
+            self._broadcast_shared_visual_settings(**broadcast_kwargs)
+        self.settingsChanged.emit()
+
+    def _on_auto_x_clicked(self):
+        self._auto_single_axis("x")
+
+    def _on_auto_y_clicked(self):
+        self._auto_single_axis("y")
+
+    def _auto_single_axis(self, axis: str):
+        if self._block_updates or not self._is_view_alive(self.active_view):
+            return
+        before = self._get_active_view_range(self.active_view)
+        self._block_updates = True
+        try:
+            if hasattr(self.active_view, "reset_view") and callable(
+                getattr(self.active_view, "reset_view")
+            ):
+                self.active_view.reset_view()
+            elif hasattr(self.active_view, "ax"):
+                self.active_view.ax.autoscale(axis=axis)
+            # Restore the untouched axis
+            if before is not None:
+                if axis == "x":
+                    self._apply_raw_view_range(self.active_view, x_range=None, y_range=before[1])
+                else:
+                    self._apply_raw_view_range(self.active_view, x_range=before[0], y_range=None)
+            after = self._get_active_view_range(self.active_view)
+            if after is not None:
+                self._record_nav_history(self.active_view, after[0], after[1])
+                self._populate_range_spinboxes(
+                    after[0][0], after[0][1], after[1][0], after[1][1], view=self.active_view
+                )
+        finally:
+            self._block_updates = False
         self.settingsChanged.emit()
 
     def _on_auto_limits_clicked(self):
@@ -3140,43 +4164,15 @@ class ViewSettingsPanel(QWidget):
         ):
             self.active_view.matplotlib_toolbar.home()
 
-        if hasattr(self.active_view, "get_view_range") and callable(
-            getattr(self.active_view, "get_view_range")
-        ):
-            (xmin, xmax), (ymin, ymax) = self.active_view.get_view_range()
+        vr = self._get_active_view_range(self.active_view)
+        if vr is not None:
+            (xmin, xmax), (ymin, ymax) = vr
+            self._record_nav_history(self.active_view, (xmin, xmax), (ymin, ymax))
             self._block_updates = True
             try:
-                is_absolute = (self.combo_range_mode.currentIndex() == 0)
-                if is_absolute:
-                    self.spin_xlim_min.setValue(xmin)
-                    self.spin_xlim_max.setValue(xmax)
-                    self.spin_ylim_min.setValue(ymin)
-                    self.spin_ylim_max.setValue(ymax)
-                else:
-                    self.spin_x_center.setValue((xmin + xmax) / 2)
-                    self.spin_x_width.setValue(xmax - xmin)
-                    self.spin_y_center.setValue((ymin + ymax) / 2)
-                    self.spin_y_height.setValue(ymax - ymin)
-            finally:
-                self._block_updates = False
-        elif hasattr(self.active_view, "ax"):
-            xlim = self.active_view.ax.get_xlim()
-            ylim = self.active_view.ax.get_ylim()
-            xmin, xmax = float(min(xlim)), float(max(xlim))
-            ymin, ymax = float(min(ylim)), float(max(ylim))
-            self._block_updates = True
-            try:
-                is_absolute = (self.combo_range_mode.currentIndex() == 0)
-                if is_absolute:
-                    self.spin_xlim_min.setValue(xmin)
-                    self.spin_xlim_max.setValue(xmax)
-                    self.spin_ylim_min.setValue(ymin)
-                    self.spin_ylim_max.setValue(ymax)
-                else:
-                    self.spin_x_center.setValue((xmin + xmax) / 2)
-                    self.spin_x_width.setValue(xmax - xmin)
-                    self.spin_y_center.setValue((ymin + ymax) / 2)
-                    self.spin_y_height.setValue(ymax - ymin)
+                self._populate_range_spinboxes(
+                    xmin, xmax, ymin, ymax, view=self.active_view
+                )
             finally:
                 self._block_updates = False
         self.settingsChanged.emit()

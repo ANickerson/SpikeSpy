@@ -513,3 +513,341 @@ def test_axis_wheel_zoom_and_drag_pan_work_in_all_modes(qtbot, synthetic_state, 
         x_after, y_after = plot.viewRange()
         assert np.allclose(x_after, x_before)
         assert np.allclose(y_after, y_before)
+
+
+def test_view_settings_panel_relative_unit_and_stim_limits(qtbot, synthetic_state):
+    """
+    Test setting image limits relative to a unit and stimulus number (both explicit
+    and tracked/active unit & stimulus), including auto-follow and mode round-trips.
+    """
+    import neo
+    import quantities as pq
+    from spikespy.ViewerState import tracked_neuron_unit
+    from spikespy.shared_viewport import get_sampling_rate_hz
+
+    sr_hz = get_sampling_rate_hz(synthetic_state)
+    stim_s = synthetic_state.event_signal.rescale(pq.s).magnitude
+
+    # Configure two units with distinct known spike sample latencies across sweeps:
+    # Unit 0: sample 200 at stim 3, sample 220 at stim 5
+    # Unit 1: sample 400 at stim 3, sample 450 at stim 5
+    u0_times = np.array([stim_s[3] + 200.0 / sr_hz, stim_s[5] + 220.0 / sr_hz]) * pq.s
+    u1_times = np.array([stim_s[3] + 400.0 / sr_hz, stim_s[5] + 450.0 / sr_hz]) * pq.s
+    synthetic_state.spike_groups = [
+        tracked_neuron_unit(event=neo.Event(u0_times, name="UnitA")),
+        tracked_neuron_unit(event=neo.Event(u1_times, name="UnitB")),
+    ]
+    synthetic_state.cur_spike_group = 0
+    synthetic_state.setStimNo(3)
+
+    panel = ViewSettingsPanel(state=synthetic_state)
+    qtbot.addWidget(panel)
+    panel.show()
+
+    mt_view = MultiTracePGView(state=synthetic_state)
+    qtbot.addWidget(mt_view)
+    mt_view.show()
+    panel.setActiveView(mt_view)
+
+    # 1. Verify switching across Absolute -> Diff -> Relative -> Absolute preserves widgets
+    panel.combo_range_mode.setCurrentIndex(1)
+    assert panel.range_stack.currentIndex() == 1
+    panel.combo_range_mode.setCurrentIndex(2)
+    assert panel.range_stack.currentIndex() == 2
+    panel.combo_range_mode.setCurrentIndex(0)
+    assert panel.range_stack.currentIndex() == 0
+
+    # 2. Switch to Relative (unit & stimulus) mode
+    panel.combo_range_mode.setCurrentIndex(2)
+    assert panel.combo_rel_unit.currentData() == "tracked"
+    assert panel.chk_rel_track_stim.isChecked()
+    assert not panel.spin_rel_stim.isEnabled()
+    assert panel.spin_rel_stim.value() == 3
+
+    # Apply relative limits around tracked unit (Unit 0 @ stim 3 -> X=200, Y=3)
+    panel.spin_x_rel_min.setValue(-50.0)
+    panel.spin_x_rel_max.setValue(50.0)
+    panel.spin_y_rel_min.setValue(-1.0)
+    panel.spin_y_rel_max.setValue(2.0)
+    panel.btn_apply_limits.click()
+
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert np.isclose(xmin, 150.0, atol=1.0)
+    assert np.isclose(xmax, 250.0, atol=1.0)
+    assert np.isclose(ymin, 2.0, atol=0.5)
+    assert np.isclose(ymax, 5.0, atol=0.5)
+
+    # 3. Select explicit Unit 1 and explicit Stimulus 5 (X=450, Y=5)
+    panel.chk_rel_track_stim.setChecked(False)
+    assert panel.spin_rel_stim.isEnabled()
+    idx_u1 = next(
+        i for i in range(panel.combo_rel_unit.count())
+        if panel.combo_rel_unit.itemData(i) == 1
+    )
+    panel.combo_rel_unit.setCurrentIndex(idx_u1)
+    panel.spin_rel_stim.setValue(5)
+    panel.spin_x_rel_min.setValue(-30.0)
+    panel.spin_x_rel_max.setValue(30.0)
+    panel.spin_y_rel_min.setValue(-2.0)
+    panel.spin_y_rel_max.setValue(2.0)
+    panel.btn_apply_limits.click()
+
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert np.isclose(xmin, 420.0, atol=1.0)
+    assert np.isclose(xmax, 480.0, atol=1.0)
+    assert np.isclose(ymin, 3.0, atol=0.5)
+    assert np.isclose(ymax, 7.0, atol=0.5)
+
+    # 4. Nearest-sweep fallback: Unit 1 has no spike at stim 4 (nearest is 3 -> 400 or 5 -> 450)
+    panel.spin_rel_stim.setValue(6)  # nearest spike is stim 5 (sample 450)
+    panel.btn_apply_limits.click()
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert np.isclose(xmin, 420.0, atol=1.0)
+    assert np.isclose(xmax, 480.0, atol=1.0)
+    assert np.isclose(ymin, 4.0, atol=0.5)
+    assert np.isclose(ymax, 8.0, atol=0.5)
+    assert "nearest stim 5" in panel.lbl_rel_ref.text()
+
+    # 5. Auto-follow tracked unit & tracked stimulus changes
+    panel.combo_rel_unit.setCurrentIndex(0)  # (Tracked / Active Unit)
+    panel.chk_rel_track_stim.setChecked(True)
+    panel.spin_x_rel_min.setValue(-40.0)
+    panel.spin_x_rel_max.setValue(40.0)
+    panel.spin_y_rel_min.setValue(-1.0)
+    panel.spin_y_rel_max.setValue(1.0)
+    panel.chk_rel_follow.setChecked(True)
+
+    # Change tracked stimulus to 5 (Unit 0 @ stim 5 -> X=220, Y=5)
+    synthetic_state.setStimNo(5)
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert np.isclose(xmin, 180.0, atol=1.0)
+    assert np.isclose(xmax, 260.0, atol=1.0)
+    assert np.isclose(ymin, 4.0, atol=0.5)
+    assert np.isclose(ymax, 6.0, atol=0.5)
+
+    # Switch tracked/active unit to Unit 1 (Unit 1 @ stim 5 -> X=450, Y=5)
+    synthetic_state.cur_spike_group = 1
+    synthetic_state.onActiveUnitChanged.emit(1)
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert np.isclose(xmin, 410.0, atol=1.0)
+    assert np.isclose(xmax, 490.0, atol=1.0)
+    assert np.isclose(ymin, 4.0, atol=0.5)
+    assert np.isclose(ymax, 6.0, atol=0.5)
+
+    # 6. Seconds-based X view (SingleTracePGView): X ref is in seconds, Y ref is 0
+    st_view = SingleTracePGView(state=synthetic_state)
+    qtbot.addWidget(st_view)
+    st_view.show()
+    panel.chk_rel_follow.setChecked(False)
+    panel.setActiveView(st_view)
+    panel.spin_x_rel_min.setValue(-0.005)
+    panel.spin_x_rel_max.setValue(0.005)
+    panel.spin_y_rel_min.setValue(-2.0)
+    panel.spin_y_rel_max.setValue(2.0)
+    panel.btn_apply_limits.click()
+
+    expected_x_s = 450.0 / sr_hz
+    (xmin, xmax), (ymin, ymax) = st_view.get_view_range()
+    assert np.isclose(xmin, expected_x_s - 0.005, atol=1e-3)
+    assert np.isclose(xmax, expected_x_s + 0.005, atol=1e-3)
+    assert np.isclose(ymin, -2.0, atol=0.2)
+    assert np.isclose(ymax, 2.0, atol=0.2)
+
+
+def test_view_settings_panel_relative_anchors_and_nav_enhancements(qtbot, synthetic_state):
+    """
+    Test unit-relative anchor modes (most_recent, mean, minmax), X unit conversion (ms <-> samples),
+    per-axis apply & auto-range, symmetric +/- toggles, presets, Fit Unit, zoom Back/Forward
+    history, and per-view config memory / settings persistence.
+    """
+    import neo
+    import quantities as pq
+    from spikespy.ViewerState import tracked_neuron_unit
+    from spikespy.shared_viewport import get_sampling_rate_hz
+
+    sr_hz = get_sampling_rate_hz(synthetic_state)
+    stim_s = synthetic_state.event_signal.rescale(pq.s).magnitude
+
+    # Unit 0 has 3 spikes: stim 2 -> 100 samp, stim 4 -> 200 samp, stim 7 -> 300 samp
+    # mean = 200, min = 100, max = 300, most_recent = 300 (@ stim 7)
+    u0_times = (
+        np.array(
+            [
+                stim_s[2] + 100.0 / sr_hz,
+                stim_s[4] + 200.0 / sr_hz,
+                stim_s[7] + 300.0 / sr_hz,
+            ]
+        )
+        * pq.s
+    )
+    synthetic_state.spike_groups = [
+        tracked_neuron_unit(event=neo.Event(u0_times, name="UnitAnchor")),
+    ]
+    synthetic_state.cur_spike_group = 0
+    synthetic_state.setStimNo(2)
+
+    panel = ViewSettingsPanel(state=synthetic_state)
+    qtbot.addWidget(panel)
+    panel.show()
+
+    mt_view = MultiTracePGView(state=synthetic_state)
+    qtbot.addWidget(mt_view)
+    mt_view.show()
+    panel.setActiveView(mt_view)
+
+    # Dynamic unit suffixes for MultiTracePGView (samples & sweeps)
+    assert panel.spin_xlim_min.suffix() == " samp"
+    assert panel.spin_ylim_min.suffix() == " sw"
+
+    panel.combo_range_mode.setCurrentIndex(2)  # Relative
+
+    def _select_anchor(anchor_key: str):
+        idx = next(
+            i
+            for i in range(panel.combo_rel_anchor.count())
+            if panel.combo_rel_anchor.itemData(i) == anchor_key
+        )
+        panel.combo_rel_anchor.setCurrentIndex(idx)
+
+    # 1. Most Recent Event anchor (sample 300 @ stim 7, while current stim is 2)
+    panel.spin_x_rel_min.setValue(-25.0)
+    panel.spin_x_rel_max.setValue(25.0)
+    panel.spin_y_rel_min.setValue(-1.0)
+    panel.spin_y_rel_max.setValue(1.0)
+    _select_anchor("most_recent")
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert np.isclose(xmin, 275.0, atol=1.0)
+    assert np.isclose(xmax, 325.0, atol=1.0)
+    assert np.isclose(ymin, 1.0, atol=0.5)
+    assert np.isclose(ymax, 3.0, atol=0.5)
+    assert "latest @ stim 7" in panel.lbl_rel_ref.text()
+
+    # 2. Mean anchor (mean = 200 samples)
+    _select_anchor("mean")
+    (xmin, xmax), _ = mt_view.get_view_range()
+    assert np.isclose(xmin, 175.0, atol=1.0)
+    assert np.isclose(xmax, 225.0, atol=1.0)
+    assert "mean of 3" in panel.lbl_rel_ref.text()
+
+    # 3. Min / Max bounds anchor (min=100, max=300; offsets -25..+25 -> 75..325)
+    _select_anchor("minmax")
+    (xmin, xmax), _ = mt_view.get_view_range()
+    assert np.isclose(xmin, 75.0, atol=1.0)
+    assert np.isclose(xmax, 325.0, atol=1.0)
+    assert "min..max of 3" in panel.lbl_rel_ref.text()
+
+    # 4. X Units conversion: switch to ms and apply +/-5ms preset around Mean (200 samp)
+    _select_anchor("mean")
+    ms_idx = next(
+        i for i in range(panel.combo_x_unit.count()) if panel.combo_x_unit.itemData(i) == "ms"
+    )
+    panel.combo_x_unit.setCurrentIndex(ms_idx)
+    assert panel.spin_x_rel_min.suffix() == " ms"
+    panel.btn_preset_5ms.click()
+    half_samp = 0.005 * sr_hz
+    (xmin, xmax), _ = mt_view.get_view_range()
+    assert np.isclose(xmin, 200.0 - half_samp, atol=1.5)
+    assert np.isclose(xmax, 200.0 + half_samp, atol=1.5)
+
+    # 5. Per-axis apply: uncheck Y so applying X offset leaves Y unchanged
+    _, (y_before_min, y_before_max) = mt_view.get_view_range()
+    panel.chk_rel_apply_y.setChecked(False)
+    panel.spin_x_rel_min.setValue(-2.0)
+    panel.spin_x_rel_max.setValue(2.0)
+    panel.btn_apply_limits.click()
+    (xmin, xmax), (y_after_min, y_after_max) = mt_view.get_view_range()
+    assert np.isclose(y_after_min, y_before_min, atol=0.1)
+    assert np.isclose(y_after_max, y_before_max, atol=0.1)
+    assert np.isclose(xmax - xmin, 0.004 * sr_hz, atol=2.0)
+    panel.chk_rel_apply_y.setChecked(True)
+
+    # 6. Symmetric +/- toggle mirrors max -> -max
+    panel.chk_rel_sym_x.setChecked(True)
+    assert not panel.spin_x_rel_min.isEnabled()
+    panel.spin_x_rel_max.setValue(3.0)
+    panel._on_rel_max_edited_x()
+    assert np.isclose(panel.spin_x_rel_min.value(), -3.0, atol=1e-3)
+    panel.chk_rel_sym_x.setChecked(False)
+
+    # 7. Fit Unit covers all spikes (100..300 samp, sweeps 2..7) with padding
+    panel.btn_fit_unit.click()
+    (xmin, xmax), (ymin, ymax) = mt_view.get_view_range()
+    assert xmin < 100.0 and xmax > 300.0
+    assert ymin <= 2.0 and ymax >= 7.0
+
+    # 8. Zoom Back / Forward history
+    assert panel.btn_nav_back.isEnabled()
+    fit_x = (xmin, xmax)
+    panel.btn_nav_back.click()
+    back_x, _ = mt_view.get_view_range()
+    assert not np.allclose(back_x, fit_x)
+    assert panel.btn_nav_forward.isEnabled()
+    panel.btn_nav_forward.click()
+    fwd_x, _ = mt_view.get_view_range()
+    assert np.allclose(fwd_x, fit_x, atol=1.0)
+
+    # 9. Per-axis Auto X leaves Y untouched
+    panel.combo_range_mode.setCurrentIndex(0)
+    panel.combo_x_unit.setCurrentIndex(0)  # Native
+    panel.spin_xlim_min.setValue(120.0)
+    panel.spin_xlim_max.setValue(180.0)
+    panel.spin_ylim_min.setValue(2.0)
+    panel.spin_ylim_max.setValue(5.0)
+    panel.btn_apply_limits.click()
+    panel.btn_auto_x.click()
+    (ax_min, ax_max), (ay_min, ay_max) = mt_view.get_view_range()
+    assert (ax_max - ax_min) > 100.0
+    assert np.isclose(ay_min, 2.0, atol=0.5)
+    assert np.isclose(ay_max, 5.0, atol=0.5)
+
+    # 10. Per-view nav config memory + get_settings/set_settings persistence
+    panel.combo_range_mode.setCurrentIndex(2)
+    _select_anchor("minmax")
+    st_view = SingleTracePGView(state=synthetic_state)
+    qtbot.addWidget(st_view)
+    st_view.show()
+    panel.setActiveView(st_view)
+    assert panel.spin_xlim_min.suffix() == " s"
+    assert panel.spin_ylim_min.suffix() == " mV"
+    panel.combo_range_mode.setCurrentIndex(0)
+
+    # Switch back to mt_view -> restores Relative + minmax
+    panel.setActiveView(mt_view)
+    assert panel.combo_range_mode.currentIndex() == 2
+    assert panel.combo_rel_anchor.currentData() == "minmax"
+
+    # Settings round-trip
+    saved = panel.get_settings()
+    assert saved["navigation"]["range_mode"] == 2
+    assert saved["navigation"]["rel_anchor"] == "minmax"
+    panel2 = ViewSettingsPanel(state=synthetic_state)
+    qtbot.addWidget(panel2)
+    panel2.set_settings(saved)
+    assert panel2.combo_range_mode.currentIndex() == 2
+    assert panel2.combo_rel_anchor.currentData() == "minmax"
+
+    # 11. Scaling & Colour Scale sub-group lives in grp_navigation and adapts to active view
+    panel.set_settings_page("nav")
+    panel.setActiveView(mt_view)
+    assert panel.grp_navigation.isVisible()
+    assert panel.grp_nav_scaling.isVisible()
+    assert panel.nav_mt_scaling_widget.isVisible()
+    assert not panel.nav_fix_scaling_widget.isVisible()
+    assert not panel.nav_st_scaling_widget.isVisible()
+
+    panel.setActiveView(st_view)
+    assert panel.grp_nav_scaling.isVisible()
+    assert panel.nav_st_scaling_widget.isVisible()
+    assert not panel.nav_mt_scaling_widget.isVisible()
+
+    fix_view = MultiTraceFixedPGView(state=synthetic_state)
+    qtbot.addWidget(fix_view)
+    fix_view.show()
+    panel.setActiveView(fix_view)
+    assert panel.grp_nav_scaling.isVisible()
+    assert panel.nav_fix_scaling_widget.isVisible()
+    assert not panel.nav_mt_scaling_widget.isVisible()
+    assert not panel.nav_st_scaling_widget.isVisible()
+
+
+
