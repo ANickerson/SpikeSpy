@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional, Union
 
 import PySide6
+import quantities as pq
 from PySide6.QtCore import QSignalBlocker, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -166,7 +167,7 @@ class ViewSettingsPanel(QWidget):
             ("channels", "btn_page_channels", "🔀 Channels", "Channel & Unit Selection (Ctrl+2)", "Ctrl+2"),
             ("unit", "btn_page_unit", "🎯 Unit", "Active Unit Info & Auto-Tracking (Ctrl+3)", "Ctrl+3"),
             ("nav", "btn_page_nav", "🧭 Nav", "Plot Navigation & Axis Limits (Ctrl+4)", "Ctrl+4"),
-            ("stream", "btn_page_stream", "📡 Stream", "Live Acquisition & Streaming Settings (Ctrl+5)", "Ctrl+5"),
+            ("stream", "btn_page_stream", "📡 Rec/Stream", "Recording, Sweep & Live Stream Settings (Ctrl+5)", "Ctrl+5"),
             ("all", "btn_page_all", "☰ All", "Show All Settings Groups Together", None),
         ]
 
@@ -281,6 +282,14 @@ class ViewSettingsPanel(QWidget):
         row_live.addWidget(self.chk_sync_group_visuals)
         grp_layout.addLayout(row_live)
 
+        self.chk_auto_unit_chan = QCheckBox("Auto-switch to unit's channel", self.grp_unit_selector)
+        self.chk_auto_unit_chan.setToolTip(
+            "Automatically switch the global default analog channel to a unit's assigned channel "
+            "when selecting that unit."
+        )
+        self.chk_auto_unit_chan.toggled.connect(self._on_auto_unit_chan_toggled)
+        grp_layout.addWidget(self.chk_auto_unit_chan)
+
         # Compatibility controls kept hidden in layout (so existing tests or callers can still use them)
         row_opts = QHBoxLayout()
         self.chk_multichannel = QCheckBox("Multi-Ch", self.grp_unit_selector)
@@ -388,6 +397,8 @@ class ViewSettingsPanel(QWidget):
             self._refresh_unit_combo()
             self._refresh_channel_combo()
             self._sync_follow_events_checkbox()
+            self._sync_auto_unit_chan_checkbox()
+            self._sync_recording_dataset_controls()
             self._sync_streaming_controls_from_state()
 
         self.refresh_target_views()
@@ -1064,12 +1075,13 @@ class ViewSettingsPanel(QWidget):
         return grp
 
     def _create_streaming_group(self) -> QGroupBox:
-        grp = QGroupBox("Live & Streaming Settings", self)
+        grp = QGroupBox("Recording & Stream Settings", self)
         layout = QVBoxLayout(grp)
         layout.setSpacing(6)
 
-        # Status & Quick Actions
-        status_grp = QGroupBox("Status & Quick Actions", grp)
+        # Status & Quick Actions (live-only)
+        status_grp = QGroupBox("Live Stream Status", grp)
+        self.grp_stream_status = status_grp
         status_layout = QVBoxLayout(status_grp)
         status_layout.setContentsMargins(6, 6, 6, 6)
         status_layout.setSpacing(4)
@@ -1094,8 +1106,48 @@ class ViewSettingsPanel(QWidget):
         status_layout.addWidget(self.chk_stream_follow_live)
         layout.addWidget(status_grp)
 
-        # Acquisition & Channels
-        acq_grp = QGroupBox("Acquisition & Channels", grp)
+        # Recording & Sweep Settings (unified for both offline and live)
+        rec_grp = QGroupBox("Recording & Sweep Settings", grp)
+        self.grp_recording_dataset = rec_grp
+        rec_form = QFormLayout(rec_grp)
+        rec_form.setContentsMargins(6, 6, 6, 6)
+        rec_form.setSpacing(4)
+
+        self.combo_recording_analog = QComboBox(rec_grp)
+        self.combo_recording_analog.setToolTip(
+            "Global default analog channel used by views set to 'Auto (Active Channel)' "
+            "and unit analysis fallbacks."
+        )
+        self.combo_recording_analog.currentIndexChanged.connect(
+            self._on_recording_analog_changed
+        )
+        rec_form.addRow("Default Analog Channel:", self.combo_recording_analog)
+
+        self.combo_recording_event = QComboBox(rec_grp)
+        self.combo_recording_event.setToolTip(
+            "Stimulus/trigger event channel used to slice sweeps and compute latencies."
+        )
+        self.combo_recording_event.currentIndexChanged.connect(
+            self._on_recording_event_changed
+        )
+        rec_form.addRow("Event Channel:", self.combo_recording_event)
+
+        self.spin_stream_window_ms = QDoubleSpinBox(rec_grp)
+        self.spin_stream_window_ms.setRange(10.0, 5000.0)
+        self.spin_stream_window_ms.setSingleStep(50.0)
+        self.spin_stream_window_ms.setValue(500.0)
+        self.spin_stream_window_ms.setSuffix(" ms")
+        self.spin_stream_window_ms.setKeyboardTracking(False)
+        self.spin_stream_window_ms.setToolTip(
+            "Sweep / ERP window duration after each stimulus event (applies to both offline and live)."
+        )
+        self.spin_stream_window_ms.valueChanged.connect(self._on_sweep_window_changed)
+        rec_form.addRow("Sweep Window:", self.spin_stream_window_ms)
+        layout.addWidget(rec_grp)
+
+        # Live Acquisition Channels (live-only)
+        acq_grp = QGroupBox("Live Acquisition Channels", grp)
+        self.grp_stream_acq = acq_grp
         acq_form = QFormLayout(acq_grp)
         acq_form.setContentsMargins(6, 6, 6, 6)
         acq_form.setSpacing(4)
@@ -1112,13 +1164,6 @@ class ViewSettingsPanel(QWidget):
         )
         acq_form.addRow("Active Channels:", self.edit_stream_active_chans)
 
-        self.spin_stream_window_ms = QDoubleSpinBox(acq_grp)
-        self.spin_stream_window_ms.setRange(10.0, 5000.0)
-        self.spin_stream_window_ms.setValue(500.0)
-        self.spin_stream_window_ms.setSuffix(" ms")
-        self.spin_stream_window_ms.valueChanged.connect(self._on_streaming_ui_changed)
-        acq_form.addRow("Sweep Window:", self.spin_stream_window_ms)
-
         self.spin_stream_pre_ms = QDoubleSpinBox(acq_grp)
         self.spin_stream_pre_ms.setRange(0.0, 500.0)
         self.spin_stream_pre_ms.setValue(0.0)
@@ -1127,8 +1172,9 @@ class ViewSettingsPanel(QWidget):
         acq_form.addRow("Pre-Stimulus:", self.spin_stream_pre_ms)
         layout.addWidget(acq_grp)
 
-        # Trigger & Pulse Alignment
-        trig_grp = QGroupBox("Trigger & Pulse Alignment", grp)
+        # Trigger & Pulse Alignment (live-only)
+        trig_grp = QGroupBox("Live Trigger & Pulse Alignment", grp)
+        self.grp_stream_trig = trig_grp
         trig_form = QFormLayout(trig_grp)
         trig_form.setContentsMargins(6, 6, 6, 6)
         trig_form.setSpacing(4)
@@ -1172,8 +1218,9 @@ class ViewSettingsPanel(QWidget):
         trig_form.addRow("", self.chk_stream_auto_align)
         layout.addWidget(trig_grp)
 
-        # Online Filtering & Performance
+        # Online Filtering & Performance (live-only)
         perf_grp = QGroupBox("Online Filtering & Performance", grp)
+        self.grp_stream_perf = perf_grp
         perf_form = QFormLayout(perf_grp)
         perf_form.setContentsMargins(6, 6, 6, 6)
         perf_form.setSpacing(4)
@@ -1210,8 +1257,9 @@ class ViewSettingsPanel(QWidget):
         perf_form.addRow("UI Refresh Rate:", self.spin_stream_refresh_ms)
         layout.addWidget(perf_grp)
 
-        # Connection (ZMQ / HTTP)
+        # Connection (ZMQ / HTTP) (live-only)
         conn_grp = QGroupBox("Connection (ZMQ / HTTP)", grp)
+        self.grp_stream_conn = conn_grp
         conn_form = QFormLayout(conn_grp)
         conn_form.setContentsMargins(6, 6, 6, 6)
         conn_form.setSpacing(4)
@@ -1409,7 +1457,7 @@ class ViewSettingsPanel(QWidget):
             "channels": "Channels",
             "unit": "Unit",
             "nav": "Nav",
-            "stream": "Stream",
+            "stream": "Recording & Stream",
             "all": "All",
         }
         label = page_names.get(page_key, page_key.capitalize())
@@ -1712,6 +1760,133 @@ class ViewSettingsPanel(QWidget):
             )
         self.settingsChanged.emit()
 
+    def _on_auto_unit_chan_toggled(self, checked: bool):
+        if self.state is not None:
+            self.state.auto_switch_unit_channel = bool(checked)
+        self.settingsChanged.emit()
+
+    def _sync_auto_unit_chan_checkbox(self, *args):
+        if not hasattr(self, "chk_auto_unit_chan") or self.state is None:
+            return
+        with QSignalBlocker(self.chk_auto_unit_chan):
+            self.chk_auto_unit_chan.setChecked(
+                bool(getattr(self.state, "auto_switch_unit_channel", False))
+            )
+
+    def _on_recording_analog_changed(self, _index: int):
+        if self._syncing_streaming or self.state is None:
+            return
+        data = self.combo_recording_analog.currentData()
+        if data is None:
+            return
+        if hasattr(self.state, "set_active_channel"):
+            self.state.set_active_channel(data)
+        elif hasattr(self.state, "set_data"):
+            self.state.set_data(analog_signal=data)
+        self.settingsChanged.emit()
+
+    def _on_recording_event_changed(self, _index: int):
+        if self._syncing_streaming or self.state is None:
+            return
+        data = self.combo_recording_event.currentData()
+        if data is None:
+            return
+        if hasattr(self.state, "set_data"):
+            self.state.set_data(event_signal=data)
+        self.settingsChanged.emit()
+
+    def _on_sweep_window_changed(self, value_ms: float):
+        if self._syncing_streaming or self.state is None:
+            return
+        val = float(value_ms)
+        if hasattr(self.state, "update_live_config"):
+            self.state.update_live_config(window_ms=val)
+        if not getattr(self.state, "is_streaming", False) and hasattr(
+            self.state, "set_window_size"
+        ):
+            cur_ws = getattr(self.state, "window_size", None)
+            cur_ms = None
+            if cur_ws is not None:
+                try:
+                    cur_ms = float(cur_ws.rescale(pq.ms).magnitude)
+                except Exception:
+                    try:
+                        cur_ms = float(cur_ws) * 1000.0
+                    except Exception:
+                        cur_ms = None
+            if cur_ms is None or abs(cur_ms - val) > 1e-6:
+                self.state.set_window_size(val)
+        self.settingsChanged.emit()
+
+    def _sync_recording_analog_selection(self, channel_name: str = ""):
+        if not hasattr(self, "combo_recording_analog"):
+            return
+        with QSignalBlocker(self.combo_recording_analog):
+            idx = -1
+            if channel_name:
+                idx = self.combo_recording_analog.findText(str(channel_name))
+            if idx < 0 and self.state is not None and self.state.analog_signal is not None:
+                idx = self.combo_recording_analog.findData(self.state.analog_signal)
+                if idx < 0:
+                    sig_name = getattr(self.state.analog_signal, "name", "")
+                    if sig_name:
+                        idx = self.combo_recording_analog.findText(str(sig_name))
+            if idx >= 0:
+                self.combo_recording_analog.setCurrentIndex(idx)
+
+    def _sync_recording_dataset_controls(self, *args):
+        if self.state is None or not hasattr(self, "combo_recording_analog"):
+            return
+        prev_sync = self._syncing_streaming
+        self._syncing_streaming = True
+        try:
+            seg = getattr(self.state, "segment", None)
+            with QSignalBlocker(self.combo_recording_analog), QSignalBlocker(
+                self.combo_recording_event
+            ):
+                self.combo_recording_analog.clear()
+                self.combo_recording_event.clear()
+                if seg is not None:
+                    for asig in getattr(seg, "analogsignals", []) or []:
+                        self.combo_recording_analog.addItem(
+                            getattr(asig, "name", "") or "Analog", userData=asig
+                        )
+                    for evt in getattr(seg, "events", []) or []:
+                        self.combo_recording_event.addItem(
+                            getattr(evt, "name", "") or "Event", userData=evt
+                        )
+                if self.state.analog_signal is not None:
+                    a_idx = self.combo_recording_analog.findData(self.state.analog_signal)
+                    if a_idx < 0:
+                        a_name = getattr(self.state.analog_signal, "name", "")
+                        if a_name:
+                            a_idx = self.combo_recording_analog.findText(str(a_name))
+                    if a_idx >= 0:
+                        self.combo_recording_analog.setCurrentIndex(a_idx)
+                if self.state.event_signal is not None:
+                    e_idx = self.combo_recording_event.findData(self.state.event_signal)
+                    if e_idx < 0:
+                        e_name = getattr(self.state.event_signal, "name", "")
+                        if e_name:
+                            e_idx = self.combo_recording_event.findText(str(e_name))
+                    if e_idx >= 0:
+                        self.combo_recording_event.setCurrentIndex(e_idx)
+
+            ws = getattr(self.state, "window_size", None)
+            if ws is not None and hasattr(self, "spin_stream_window_ms"):
+                try:
+                    ws_ms = float(ws.rescale(pq.ms).magnitude)
+                except Exception:
+                    try:
+                        ws_ms = float(ws) * 1000.0
+                    except Exception:
+                        ws_ms = None
+                if ws_ms is not None:
+                    with QSignalBlocker(self.spin_stream_window_ms):
+                        self.spin_stream_window_ms.setValue(ws_ms)
+        finally:
+            self._syncing_streaming = prev_sync
+
     def _sync_streaming_controls_from_state(self, *args):
         if not hasattr(self, "grp_streaming") or self.state is None:
             return
@@ -1860,6 +2035,10 @@ class ViewSettingsPanel(QWidget):
         if hasattr(self.state, "onLoadNewFile"):
             self._state_connections.append((self.state.onLoadNewFile, self._refresh_unit_combo))
             self.state.onLoadNewFile.connect(self._refresh_unit_combo)
+            self._state_connections.append((self.state.onLoadNewFile, self._sync_recording_dataset_controls))
+            self.state.onLoadNewFile.connect(self._sync_recording_dataset_controls)
+            self._state_connections.append((self.state.onLoadNewFile, self._sync_auto_unit_chan_checkbox))
+            self.state.onLoadNewFile.connect(self._sync_auto_unit_chan_checkbox)
         if hasattr(self.state, "onHideViewTopBarsChanged"):
             self._state_connections.append((self.state.onHideViewTopBarsChanged, self._on_hide_top_bars_state_changed))
             self.state.onHideViewTopBarsChanged.connect(self._on_hide_top_bars_state_changed)
@@ -1874,6 +2053,8 @@ class ViewSettingsPanel(QWidget):
         if hasattr(self.state, "onChannelChange"):
             self._state_connections.append((self.state.onChannelChange, self._refresh_channel_combo))
             self.state.onChannelChange.connect(self._refresh_channel_combo)
+            self._state_connections.append((self.state.onChannelChange, self._sync_recording_analog_selection))
+            self.state.onChannelChange.connect(self._sync_recording_analog_selection)
         if hasattr(self.state, "onSharedChannelSetChanged"):
             self._state_connections.append((self.state.onSharedChannelSetChanged, self._refresh_channel_combo))
             self.state.onSharedChannelSetChanged.connect(self._refresh_channel_combo)
@@ -1912,10 +2093,24 @@ class ViewSettingsPanel(QWidget):
         if hasattr(self, "chk_follow_events"):
             self.chk_follow_events.setVisible(show_live)
         if hasattr(self, "btn_page_stream"):
-            self.btn_page_stream.setVisible(show_live)
-        if offline and getattr(self, "_current_page", None) == "stream" and not getattr(self, "_locked_page", None):
-            if hasattr(self, "set_page"):
-                self.set_page("view")
+            self.btn_page_stream.setVisible(True)
+            self.btn_page_stream.setText("📼 Recording" if offline else "📡 Rec/Stream")
+        if hasattr(self, "grp_streaming"):
+            self.grp_streaming.setTitle(
+                "Recording Settings" if offline else "Recording & Stream Settings"
+            )
+        for attr in (
+            "grp_stream_status",
+            "grp_stream_acq",
+            "grp_stream_trig",
+            "grp_stream_perf",
+            "grp_stream_conn",
+        ):
+            grp = getattr(self, attr, None)
+            if grp is not None:
+                grp.setVisible(show_live)
+        if hasattr(self, "grp_recording_dataset"):
+            self.grp_recording_dataset.setVisible(True)
         if hasattr(self, "combo_channel"):
             self._refresh_channel_combo()
 

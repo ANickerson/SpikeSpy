@@ -443,7 +443,7 @@ class MdiView(QMainWindow):
         self.stream_settings_panel = ViewSettingsPanel(
             parent=self, state=self.state, initial_page="stream", show_page_bar=False
         )
-        self.stream_settings_panel.setWindowTitle("Streaming")
+        self.stream_settings_panel.setWindowTitle("Recording & Stream")
 
         self._sidebar_settings_panels: List[ViewSettingsPanel] = [
             self.settings_panel,
@@ -454,7 +454,8 @@ class MdiView(QMainWindow):
 
         self.active_unit_info_panel = ActiveUnitInfoView(parent=self, state=self.state)
         self.shared_channel_panel = SharedChannelPanel(parent=self, state=self.state)
-        self.neo_settings_panel = NeoSettingsView(parent=self, state=self.state)
+        # Backwards-compatible alias: Recording Settings are now merged into Recording & Stream
+        self.neo_settings_panel = self.stream_settings_panel
 
         self.sidebar.add_panel(
             "view_settings", "View Settings", "⚙", self.settings_panel, permanent=True
@@ -466,16 +467,13 @@ class MdiView(QMainWindow):
             "nav", "Axis Limits", "📏", self.nav_settings_panel, permanent=True
         )
         self.sidebar.add_panel(
-            "stream", "Streaming", "📡", self.stream_settings_panel, permanent=True
+            "stream", "Recording & Stream", "📡", self.stream_settings_panel, permanent=True
         )
         self.sidebar.add_panel(
             "active_unit_info", "Active Unit Info", "🎯", self.active_unit_info_panel, permanent=True
         )
         self.sidebar.add_panel(
             "shared_channels", "Shared Channels", "🔗", self.shared_channel_panel, permanent=True
-        )
-        self.sidebar.add_panel(
-            "neo_settings", "Recording Settings", "📼", self.neo_settings_panel, permanent=True
         )
 
         self.sidebar.activate_panel("view_settings", reveal_if_collapsed=True, switch_tab=True)
@@ -1061,8 +1059,8 @@ class MdiView(QMainWindow):
         return self._activate_sidebar_panel("active_unit_info")
 
     def open_or_show_neo_settings(self):
-        """Opens or activates the Recording Settings (NeoSettingsView) panel in the dedicated sidebar."""
-        return self._activate_sidebar_panel("neo_settings")
+        """Opens or activates the unified Recording & Stream Settings panel in the dedicated sidebar."""
+        return self.open_or_show_stream_settings_panel()
 
     def open_or_show_spike_proposal_config(self):
         """Opens or activates the SpikeProposalConfigView dock panel."""
@@ -1303,6 +1301,14 @@ class MdiView(QMainWindow):
                 self.btn_offline_mode.setText("📡 Live Mode")
                 self.btn_offline_mode.setStyleSheet("")
             self.btn_offline_mode.blockSignals(False)
+        if hasattr(self, "sidebar") and self.sidebar is not None:
+            entry = self.sidebar.get_entry("stream")
+            if entry is not None:
+                entry.title = "Recording Settings" if offline else "Recording & Stream"
+                entry.button.setText("📼" if offline else "📡")
+                entry.button.setToolTip(entry.title)
+                if self.sidebar.active_panel_id() == "stream":
+                    self.sidebar.title_label.setText(entry.title)
         if hasattr(self, "settings_file"):
             self.settings_file.setValue("offline_mode", offline)
         self._update_live_cockpit_bar()
@@ -1918,13 +1924,12 @@ class MdiView(QMainWindow):
         menu_tables.addAction("View Settings Panel", lambda: self.open_or_show_view_settings_panel())
         menu_tables.addAction("Channels Settings Panel", lambda: self.open_or_show_channels_settings_panel())
         menu_tables.addAction("Axis Limits Panel", lambda: self.open_or_show_nav_settings_panel())
-        menu_tables.addAction("Streaming Settings Panel", lambda: self.open_or_show_stream_settings_panel())
+        menu_tables.addAction("Recording & Stream Settings", lambda: self.open_or_show_stream_settings_panel())
         menu_tables.addAction("Pinned Settings for Active View", lambda: self.new_settings_panel(pinned=True))
         menu_tables.addAction("SharedChannelPanel", lambda: self.open_or_show_shared_channel_panel())
         menu_tables.addAction("SpikeGroupTable", lambda: self.newWindow("SpikeGroupTable"))
         menu_tables.addAction("Events", lambda: self.newWindow("Events"))
         menu_tables.addAction("Data", lambda: self.newWindow("Data"))
-        menu_tables.addAction("Recording Settings", lambda: self.open_or_show_neo_settings())
 
         self.panels_menu.addSeparator()
         menu_legacy = self.panels_menu.addMenu("Legacy")
@@ -2039,10 +2044,7 @@ class MdiView(QMainWindow):
             QAction("Axis Limits...", self, triggered=lambda: self.open_or_show_nav_settings_panel())
         )
         view_menu.addAction(
-            QAction("Streaming Settings...", self, triggered=lambda: self.open_or_show_stream_settings_panel())
-        )
-        view_menu.addAction(
-            QAction("Recording Settings...", self, triggered=self.open_or_show_neo_settings)
+            QAction("Recording & Stream Settings...", self, triggered=lambda: self.open_or_show_stream_settings_panel())
         )
         view_menu.addAction(
             QAction(

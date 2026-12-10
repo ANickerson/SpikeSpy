@@ -5013,9 +5013,13 @@ class ViewerState(QObject):
 
     def set_window_size(self, window_size):
         self.window_size = window_size * pq.ms
+        if isinstance(getattr(self, "live_config", None), dict):
+            self.live_config["window_ms"] = float(window_size)
         self._get_erp.cache_clear()
         self._notify_dataset_loaded("window")
         self.onLoadNewFile.emit()
+        if hasattr(self, "onLiveConfigChanged"):
+            self.onLiveConfigChanged.emit()
 
     def get_unit_suggestions(self):
         # This will return a list of event suggestions provided by all the activated UnitSuggestion providers

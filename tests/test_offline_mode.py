@@ -201,10 +201,16 @@ def test_offline_mode_hides_live_controls_across_panels(qtbot):
     container.view_state.setStimNo(3, user_set=True)
     assert container.view_state.follow_live is True
 
-    # ViewSettingsPanel
+    # ViewSettingsPanel: live-only sub-groups hide in offline mode while unified Recording & Sweep Settings stay accessible
     assert settings_panel.chk_follow_events.isHidden() is True
-    assert settings_panel.btn_page_stream.isHidden() is True
-    assert settings_panel._current_page == "view"
+    assert settings_panel.btn_page_stream.isHidden() is False
+    assert "Recording" in settings_panel.btn_page_stream.text()
+    assert settings_panel.grp_recording_dataset.isHidden() is False
+    assert settings_panel.grp_stream_status.isHidden() is True
+    assert settings_panel.grp_stream_acq.isHidden() is True
+    assert settings_panel.grp_stream_trig.isHidden() is True
+    assert settings_panel.grp_stream_perf.isHidden() is True
+    assert settings_panel.grp_stream_conn.isHidden() is True
 
     # ActiveUnitInfoView, TrackingView, SpikeProposalConfigView, ChannelPurposeWidget
     assert unit_info.chk_auto_track.isHidden() is True
@@ -222,6 +228,13 @@ def test_offline_mode_hides_live_controls_across_panels(qtbot):
     assert container._act_follow_events.isVisible() is True
     assert settings_panel.chk_follow_events.isHidden() is False
     assert settings_panel.btn_page_stream.isHidden() is False
+    assert "Stream" in settings_panel.btn_page_stream.text()
+    assert settings_panel.grp_recording_dataset.isHidden() is False
+    assert settings_panel.grp_stream_status.isHidden() is False
+    assert settings_panel.grp_stream_acq.isHidden() is False
+    assert settings_panel.grp_stream_trig.isHidden() is False
+    assert settings_panel.grp_stream_perf.isHidden() is False
+    assert settings_panel.grp_stream_conn.isHidden() is False
     assert unit_info.chk_auto_track.isHidden() is False
     assert tracking.qcb_auto_track.isHidden() is False
     assert proposals.chk_auto_scan.isHidden() is False
